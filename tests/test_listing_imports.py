@@ -23,6 +23,7 @@ from app.models.enums import DealStatus
 from app.models.import_models import ListingImport
 from app.models.inventory_models import Donor, Part, Phone
 from app.models.pricing_models import DealAlert
+from app.models.task_models import Task
 from app.services import config_service, listing_imports as li, listing_photos
 from app.services.listing_imports import DuplicateListingError, ImportRequest, ListingImportError
 from tests.conftest import model_id
@@ -162,6 +163,8 @@ async def test_importing_a_phone_makes_the_same_record_as_buy(session, actor_id)
     row = (await session.execute(select(ListingImport))).scalar_one()
     assert (row.listing_key, row.entity_type, row.entity_id) == ("vinted:4837261", "PHONE", phone.internal_id)
     assert row.snapshot["title"] == "iPhone 13 Pro 256GB Sierra Blue" and row.actor_discord_id == actor_id
+    ticket = (await session.execute(select(Task).where(Task.phone_id == phone.id))).scalar_one()
+    assert ticket.stage == "TEST" and ticket.status in ("TODO", "IN_PROGRESS")
 
 
 async def test_the_listing_cannot_be_imported_twice_even_via_a_different_link(session, actor_id):

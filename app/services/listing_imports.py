@@ -38,6 +38,7 @@ from app.services import config_service, deal_queue
 from app.services import donors as donors_service
 from app.services import orders as orders_service
 from app.services import phones as phones_service
+from app.services import phone_tickets
 from app.services.events import log_event
 
 MAX_KEY_LEN = 320
@@ -537,6 +538,10 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
         row.entity_type, row.entity_id = "PHONE", phone.internal_id
         result.internal_id, result.label, result.acquisition = phone.internal_id, phone.display_name(), acq.value
         result.closed_deal_id = await _close_matching_deal(session, key, phone, actor_discord_id, total_paid)
+        # The browser import bypasses Discord's intake wizard, so create the
+        # same first workflow task now rather than waiting for the background
+        # task engine to notice a newly purchased device.
+        await phone_tickets.sync_phone_tickets(session, only_phone_id=phone.id)
 
     elif req.kind == "DONOR":
         donor = await donors_service.buy_donor(session, donors_service.BuyDonorInput(
