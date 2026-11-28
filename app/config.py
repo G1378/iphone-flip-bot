@@ -58,6 +58,20 @@ class Settings(BaseSettings):
     vinted_results_per_query: int = 40
     vinted_max_detail_lookups_per_scan: int = 8   # listing-page fetches (to read descriptions) per scan
 
+    # --- Browser extension (the "Bought" button on Vinted / eBay / Facebook ...) --------------
+    # A small HTTP API inside the bot process that the Chrome extension talks to. OFF unless
+    # EXTENSION_API_KEY is set (24+ characters; generate one with `openssl rand -hex 24`).
+    extension_api_key: str = ""
+    extension_api_host: str = "0.0.0.0"
+    extension_api_port: int = 8787
+    # Which Discord user the bot records as the buyer for extension imports. Blank = the first
+    # id in DISCORD_BOOTSTRAP_ADMIN_IDS.
+    extension_discord_user_id: Optional[int] = None
+    # Where saved listing photos live (a Docker volume). Kept until the phone is sold; see docs/BROWSER_EXTENSION.md.
+    extension_photo_dir: str = "/data/listing_photos"
+    extension_photos_per_listing: int = 6
+    extension_part_photo_days: int = 30    # part-order photos are deleted this long after the order is received
+
     # --- Google Sheets ----------------------------------------------------
     google_service_account_file: str = "/run/secrets/google_service_account.json"
     google_sheets_spreadsheet_id: str = ""
@@ -100,6 +114,18 @@ class Settings(BaseSettings):
         if not self.vinted_enabled:
             return False
         return bool(self.vinted_proxy_list) or not self.vinted_require_proxy
+
+    @property
+    def extension_actor_id(self) -> Optional[int]:
+        """The Discord id extension imports are recorded under."""
+        if self.extension_discord_user_id:
+            return self.extension_discord_user_id
+        ids = self.bootstrap_admin_id_list
+        return ids[0] if ids else None
+
+    @property
+    def extension_api_configured(self) -> bool:
+        return len(self.extension_api_key.strip()) >= 24 and self.extension_actor_id is not None
 
     @property
     def sheets_configured(self) -> bool:

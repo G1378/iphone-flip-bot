@@ -34,6 +34,8 @@ from app.models.commerce_models import (  # noqa: F401
 from app.models.events import InventoryEvent  # noqa: F401
 from app.models.pricing_models import PriceObservation, PriceWatchlistEntry  # noqa: F401
 from app.models.failure_models import PartFailure  # noqa: F401
+from app.models.import_models import ListingImport  # noqa: F401
+from app.models.pricing_models import DealAlert  # noqa: F401
 from app.models.task_models import JobChannel, PhoneTicketOverride, Task, TaskTemplate  # noqa: F401
 
 __all__ = [
@@ -73,4 +75,6 @@ __all__ = [
     "PhoneTicketOverride",
     "JobChannel",
     "PartFailure",
+    "ListingImport",
+    "DealAlert",
 ]

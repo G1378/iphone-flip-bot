@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Flip Bot: Bought button",
+  "version": "1.0.0",
+  "description": "Adds a Bought button under phone and part listings (Vinted, eBay, Facebook Marketplace, Gumtree, CeX ...) that logs the purchase in your iPhone Flip Bot.",
+  "minimum_chrome_version": "110",
+  "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "permissions": ["storage", "activeTab", "scripting"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Log this listing as bought (Flip Bot)" },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.vinted.co.uk/*", "*://*.vinted.com/*", "*://*.vinted.ie/*", "*://*.vinted.fr/*", "*://*.vinted.de/*",
+        "*://*.ebay.co.uk/*", "*://*.ebay.com/*", "*://*.ebay.ie/*",
+        "*://*.facebook.com/marketplace/*",
+        "*://*.gumtree.com/*",
+        "*://*.webuy.com/*"
+      ],
+      "js": [
+        "content/core.js",
+        "content/sites/vinted.js", "content/sites/ebay.js", "content/sites/facebook.js",
+        "content/sites/gumtree.js", "content/sites/generic.js",
+        "content/boot.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

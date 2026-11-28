@@ -7,6 +7,7 @@ import discord
 from discord.ext import commands
 
 from app.bot.deal_cards import post_deal_cards, refresh_card
+from app.bot.import_cards import post_import
 from app.bot.autodefer import AutoDeferTree, install_send_message_fallback, monitor_event_loop_lag
 from app.config import settings
 from app.db import session_scope
@@ -49,6 +50,7 @@ class FlipBot(commands.Bot):
         self.vinted_client = get_vinted_client()
         self.job_scheduler: JobScheduler | None = None
         self._lag_monitor_task: asyncio.Task | None = None
+        self.extension_api = None
 
     async def setup_hook(self) -> None:
         # Ensure default configuration exists before any command runs.
@@ -76,6 +78,30 @@ class FlipBot(commands.Bot):
             deal_post_fn=self._post_deals, deal_refresh_fn=self._refresh_deals,
         )
         self.job_scheduler.start()
+        await self._start_extension_api()
+
+    async def _start_extension_api(self) -> None:
+        """The HTTP API behind the browser extension. Off unless EXTENSION_API_KEY is set; if it can't start
+        (port in use ...) the bot carries on without it."""
+        if not settings.extension_api_configured:
+            if settings.extension_api_key:
+                logger.warning("Browser extension API NOT started: EXTENSION_API_KEY must be 24+ characters and a buyer "
+                               "must be known (set DISCORD_BOOTSTRAP_ADMIN_IDS or EXTENSION_DISCORD_USER_ID).")
+            else:
+                logger.info("Browser extension API off (EXTENSION_API_KEY not set).")
+            return
+        from app.api.extension_api import ExtensionApi
+        api = ExtensionApi(
+            api_key=settings.extension_api_key.strip(), actor_id=settings.extension_actor_id,
+            host=settings.extension_api_host, port=settings.extension_api_port,
+            on_imported=lambda result: post_import(self, result), on_deal_closed=lambda alert_id: self._refresh_deals([alert_id]),
+        )
+        try:
+            await api.start()
+        except OSError as e:
+            logger.error("Browser extension API could not start on port %s: %s", settings.extension_api_port, e)
+            return
+        self.extension_api = api
 
     async def _notify_channels(self, message: str) -> None:
         async with session_scope() as session:
@@ -111,6 +137,8 @@ class FlipBot(commands.Bot):
             self._lag_monitor_task.cancel()
         if self.job_scheduler:
             await self.job_scheduler.shutdown()
+        if self.extension_api is not None:
+            await self.extension_api.stop()
         if hasattr(self.ebay_client, "aclose"):
             await self.ebay_client.aclose()
         await self.vinted_client.aclose()

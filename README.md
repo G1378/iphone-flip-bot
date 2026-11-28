@@ -353,6 +353,15 @@ estimate, *and* it meets your minimum ROI. Vinted is optional and off by default
 **Full guide, rules, settings and Vinted setup: [`docs/BUY_PAGE.md`](docs/BUY_PAGE.md).**
 Commands: `/deal-scan` `/deals` `/buy-page` `/deal-status`.
 
+## 10c. Browser extension: a Bought button on Vinted, eBay, Facebook ...
+
+A Chrome extension adds a **💰 Bought** button under phone and part listings. It prefills a form from the page
+(model, storage, colour, price, postage, photos) and records the purchase exactly like `/buy`: phones, donors,
+or parts (as an order you `/receive` later). It catches duplicates, closes the matching buy-page card, and
+keeps the listing's URL and photos until the phone is sold. It is off until you set `EXTENSION_API_KEY`.
+
+**Setup, usage, away-from-home access and troubleshooting: [`docs/BROWSER_EXTENSION.md`](docs/BROWSER_EXTENSION.md).**
+
 ---
 
 ## 11. Discord command reference

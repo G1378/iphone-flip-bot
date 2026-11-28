@@ -1,0 +1,7 @@
+{
+  "name": "flipbot-extension-tests",
+  "private": true,
+  "description": "Runs the extension's real scripts in jsdom. `npm install && npm test`. Set FLIPBOT_TEST_API / FLIPBOT_TEST_KEY to run against a real bot instead of the built-in fake.",
+  "scripts": { "test": "node run.js" },
+  "devDependencies": { "jsdom": "^24.0.0" }
+}

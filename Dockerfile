@@ -29,7 +29,8 @@ COPY scripts ./scripts
 
 # Non-root user - the app never needs root inside the container.
 RUN useradd --create-home --uid 1000 flipbot \
-    && chown -R flipbot:flipbot /app
+    && mkdir -p /data/listing_photos \
+    && chown -R flipbot:flipbot /app /data
 RUN chmod +x scripts/entrypoint.sh
 USER flipbot
 

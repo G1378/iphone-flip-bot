@@ -1,0 +1,164 @@
+# Browser extension: the "Bought" button
+
+A Chrome extension that adds a **💰 Bought** button under a listing on Vinted, eBay, Facebook Marketplace,
+Gumtree and CeX (and, through the toolbar icon, any other site that sells phones or parts). Press it, check
+the prefilled form, and the purchase is recorded in the bot exactly as if you had used `/buy`.
+
+```
+Chrome on your PC  ──►  http://<pi>:8787  ──►  the bot's services  ──►  Postgres
+ (button + panel)        (API inside the bot)   (same code as /buy)
+```
+
+## What it does
+
+| You bought | Panel tab | What the bot creates |
+|---|---|---|
+| A phone to resell or repair | **Phone** | A phone (`IP-…`) via the same function as `/buy`. Status `PURCHASED`. |
+| A phone sold for parts | **Donor** | A donor (`DF-…`), `AWAITING_TEARDOWN`. |
+| Parts | **Part** | A parts order (`PO-…`) in **Ordered** state. Run `/receive PO-…` when it arrives and the parts appear in stock. Tick **Already received** if you have it in hand and the stock is created straight away. |
+
+- **Prefilled, never blind.** The panel reads title, price, postage, photos and seller from the page, then the bot
+  guesses model, storage, colour, resale/repair and phone/part/donor from the title. Everything is editable.
+- **Exact models only.** The model list is your catalog. A model that isn't in it is blocked: add it in Discord with
+  `/config phone-models add`, then reopen the panel (same rule as `/buy`).
+- **Duplicates are caught.** A listing is identified by its marketplace id, not its web address, so tracking links,
+  slugs and `vinted.co.uk` / `vinted.fr` all count as the same listing. It also catches listings you already
+  bought from a buy-page card. You can still log it again deliberately.
+- **Buy-page cards are closed.** If the listing is a pending deal card, pressing Bought closes the card (one phone,
+  not two) and the Discord card updates.
+- **Discord confirmation.** Each import posts a ✅ message in `#inventory` (phones), `#donors-parts` (donors) or
+  `#repairs` (part orders), falling back to `#notifications`.
+- **Source kept.** The listing URL, a copy of what the listing said (they vanish once sold) and the price are stored
+  against the item. The listing URL is also in the item's notes.
+
+### Saved photos
+
+Up to `EXTENSION_PHOTOS_PER_LISTING` (6) photos are saved on the Pi in the `listing_photos` Docker volume, at
+`/data/listing_photos/<id>/01.jpg …`. They are deleted automatically (checked every 6 hours):
+
+- **Phone:** when it is sold (status `SOLD`, `SHIPPED` or `COMPLETE`) or `SCRAPPED`.
+- **Donor:** when it is torn down.
+- **Parts order:** `EXTENSION_PART_PHOTO_DAYS` (30) days after it is received, or straight away if cancelled.
+
+Only the files go. The URL, listing text and price stay for good, so duplicate detection keeps working.
+View them with `docker compose cp bot:/data/listing_photos/IP-000123 .`.
+
+## Setup
+
+### 1. On the Pi
+
+Add to `.env` (the bot ignores the extension until a key is set):
+
+```
+EXTENSION_API_KEY=<output of: openssl rand -hex 24>
+```
+
+It must be at least 24 characters. Imports are recorded under the first ID in `DISCORD_BOOTSTRAP_ADMIN_IDS`
+(or set `EXTENSION_DISCORD_USER_ID`). Then rebuild; the database migration runs by itself:
+
+```bash
+docker compose up -d --build
+docker compose logs bot | grep -i extension      # "Browser-extension API listening on 0.0.0.0:8787"
+```
+
+Find the Pi's address with `hostname -I` (e.g. `192.168.1.50`). If the Pi runs a firewall (`sudo ufw status`),
+allow your LAN to reach the port: `sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp`.
+
+### 2. On your Windows PC
+
+1. Copy the `extension` folder to the PC (from a `git pull`, or unzip `flipbot-extension.zip`).
+2. Chrome → `chrome://extensions` → switch on **Developer mode** → **Load unpacked** → choose the `extension` folder.
+3. The options page opens. Enter `http://192.168.1.50:8787` and the key, then **Save and test**. Chrome asks to
+   allow the extension to talk to that address: choose **Allow**. You should see "Connected".
+4. Pin the extension (puzzle-piece menu) so the toolbar icon is handy.
+
+Updating later: replace the folder's files and press the reload arrow on `chrome://extensions`.
+
+## Using it
+
+1. Open a listing. On Vinted, eBay, Facebook, Gumtree and CeX the **💰 Bought** button appears under the price.
+   On any other site, click the toolbar icon instead.
+2. Check the panel. Typically you only fix the price to what you actually paid after any offer, and confirm
+   postage. Pick **Repair** if it needs fixing. Click a photo to exclude it.
+3. **Log purchase.** You get the item's ID, and a message appears in Discord.
+
+`Esc` closes the panel. **Copy debug info** (bottom right) copies what the extension read from the page.
+
+## Using it away from home (Tailscale)
+
+The API is plain HTTP, fine on your home network, not something to put on the internet. To use it elsewhere
+without exposing anything, use [Tailscale](https://tailscale.com) (free for personal use, encrypted WireGuard):
+
+1. Install Tailscale on the Pi and on the PC and sign in with the same account.
+2. In `.env` set `EXTENSION_API_BIND=<the Pi's Tailscale 100.x address>`. This stops the API answering on
+   your LAN or any other interface. Then `docker compose up -d`. If you also use it at home, put the Pi's LAN
+   address instead, or leave it at `0.0.0.0`, and use the Tailscale address only when away.
+3. In the extension options use `http://100.x.y.z:8787`.
+
+**Do not** port-forward 8787 on your router.
+
+## Settings (`.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EXTENSION_API_KEY` | (off) | Shared secret, 24+ characters. Unset = the API doesn't start. |
+| `EXTENSION_API_PORT` | `8787` | Port on the Pi. |
+| `EXTENSION_API_BIND` | `0.0.0.0` | Which Pi address to listen on. |
+| `EXTENSION_DISCORD_USER_ID` | first admin | Discord user recorded as the buyer. |
+| `EXTENSION_PHOTOS_PER_LISTING` | `6` | Photos saved per listing. |
+| `EXTENSION_PART_PHOTO_DAYS` | `30` | Days parts-order photos are kept after receipt. |
+
+## Security
+
+- One shared key, compared in constant time, sent as `Authorization: Bearer …`. Stored only in the browser profile's
+  extension storage; page scripts can't read it. The extension's service worker makes the requests, and relays
+  only the four API paths.
+- 10 wrong keys from one address lock that address out for 5 minutes.
+- Photo addresses come from the browser, so the bot refuses to fetch any that point at your own network
+  (localhost, `192.168.x.x`, `10.x.x.x` …).
+- Traffic is **not encrypted** over plain LAN HTTP: anyone on your Wi-Fi could read the key. Use Tailscale if you
+  don't trust the network.
+
+## Troubleshooting
+
+| Message | Meaning |
+|---|---|
+| "Couldn't reach …" | Pi off, bot not running, wrong address/port, firewall, or you're not on the same network/Tailscale. `curl http://<pi>:8787/ext/v1/ping` should answer `401` (that's good: it's alive and wants a key). |
+| "rejected the key" | Key differs from `.env`. Remember to restart the bot after changing `.env`. |
+| "Too many wrong keys" | Wait 5 minutes. |
+| "Not in your catalog" | `/config phone-models add`, then reopen the panel. |
+| Fields empty / button floating | The site changed its page layout. See below. |
+| API doesn't start | `docker compose logs bot` explains (key too short, no buyer ID, port in use). The rest of the bot is unaffected. |
+
+### When a site changes its layout
+
+Marketplaces redesign their pages without warning, so each site's reading rules are kept apart:
+
+```
+extension/content/sites/vinted.js    ebay.js    facebook.js    gumtree.js    generic.js (CeX + any other site)
+```
+
+Each file lists the selectors it looks for. A failure is always soft: the panel still opens with whatever it
+could read, you type the rest, and a button that can't find its anchor floats at the bottom right instead of
+vanishing. To fix a site, open the listing, click **Copy debug info** and note which fields are empty; then adjust
+the selectors in that site's file (browser dev-tools → inspect the price/title). Facebook Marketplace is the
+most fragile because its class names are scrambled; the extension reads its price relative to the heading instead.
+
+**To add a site permanently**, copy `gumtree.js`, add its domain to `content_scripts.matches` in `manifest.json`,
+and add the file to the list in `manifest.json` and `background.js`.
+
+## Limits
+
+- A part order line is for one exact model. A part that fits several models (e.g. an iPhone 11 / 12 battery) is
+  logged for one; add the others afterwards with `/part-models`.
+- Prices are assumed to be in £. If a page shows another currency the panel warns you.
+- Chrome and Chromium browsers only (Manifest V3).
+
+## For developers
+
+- Backend: `app/services/listing_imports.py` (identity, guessing, imports), `listing_photos.py` (photos),
+  `app/api/extension_api.py` (HTTP), `app/bot/import_cards.py` (Discord message), table `listing_imports`
+  (migration `e7b9c1d3f456`). Tests: `tests/test_listing_imports.py`.
+- Extension tests run the real scripts in jsdom: `cd extension/test && npm install && npm test`. Set
+  `FLIPBOT_TEST_API` and `FLIPBOT_TEST_KEY` to run the same tests against a real bot (use a throwaway database:
+  it creates records).

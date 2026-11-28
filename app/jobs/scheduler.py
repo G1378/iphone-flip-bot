@@ -20,6 +20,7 @@ from app.jobs.sheets_sync_job import run_sheets_sync
 from app.services import config_service
 from app.services import deal_queue
 from app.services import deals as deals_service
+from app.services import listing_photos
 from app.models.enums import DealSource
 
 logger = logging.getLogger(__name__)
@@ -131,12 +132,25 @@ class JobScheduler:
         self.scheduler.add_job(self._expiry_tick, IntervalTrigger(minutes=30), id="deal_expiry",
                                max_instances=1, coalesce=True)
 
+        # Listing photos saved by the browser extension are deleted once their phone is sold (see listing_photos.py).
+        self.scheduler.add_job(self._photo_cleanup_tick, IntervalTrigger(hours=6), id="photo_cleanup",
+                               next_run_time=dt.datetime.now(), max_instances=1, coalesce=True)
+
         self.scheduler.start()
 
     async def shutdown(self) -> None:
         self.scheduler.shutdown(wait=False)
 
     # ------------------------------------------------------------------
+    async def _photo_cleanup_tick(self) -> None:
+        try:
+            async with session_scope() as session:
+                cleaned = await listing_photos.cleanup_photos(session)
+            if cleaned:
+                logger.info("Deleted saved listing photos for %d item(s): %s", len(cleaned), ", ".join(cleaned))
+        except Exception:  # noqa: BLE001 - housekeeping must never crash the bot
+            logger.exception("Listing photo cleanup failed")
+
     async def _ebay_tick(self) -> None:
         status = self.state.ebay
         status.last_run_at = dt.datetime.now(dt.timezone.utc)

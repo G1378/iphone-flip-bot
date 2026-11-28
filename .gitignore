@@ -9,3 +9,5 @@ secrets/
 *.egg-info/
 .pytest_cache/
 .DS_Store
+extension/test/node_modules/
+extension/test/package-lock.json

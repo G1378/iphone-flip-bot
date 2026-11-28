@@ -13,6 +13,8 @@ volumes:
   # (not just this one) then lives on the SSD automatically. See README
   # section 10 for the full walkthrough and the bind-mount alternative.
   postgres_data:
+  # Photos saved from marketplace listings by the browser extension (deleted again once the phone is sold).
+  listing_photos:
 
 services:
   db:
@@ -50,9 +52,15 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-iphoneflip}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-iphoneflip}
       DATABASE_URL_SYNC: postgresql+psycopg2://${POSTGRES_USER:-iphoneflip}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-iphoneflip}
+      EXTENSION_API_PORT: "8787"   # port INSIDE the container; EXTENSION_API_PORT in .env is the host port
+    # The browser extension's API (see docs/BROWSER_EXTENSION.md). Nothing listens unless EXTENSION_API_KEY is set.
+    # Set EXTENSION_API_BIND to the Pi's LAN (or Tailscale) address to stop it answering on every interface.
+    ports:
+      - "${EXTENSION_API_BIND:-0.0.0.0}:${EXTENSION_API_PORT:-8787}:8787"
     volumes:
       # Mount the Google service-account key read-only, if configured.
       - ${GOOGLE_SERVICE_ACCOUNT_HOST_PATH:-./secrets/google_service_account.json}:/run/secrets/google_service_account.json:ro
+      - listing_photos:/data/listing_photos
     logging:
       driver: "json-file"
       options:
