@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
@@ -17,6 +18,7 @@ from app.db import session_scope
 from app.models.enums import AcquisitionType, LockStatus
 from app.services import config_service
 from app.services import phones as phones_service
+from app.services import phone_tickets
 from app.services import testing as testing_service
 
 
@@ -61,10 +63,18 @@ class BuyPhoneModal(discord.ui.Modal, title="Buy a phone"):
             except config_service.UnknownPhoneModelError as e:
                 await interaction.response.send_message(embed=error_embed(str(e)), ephemeral=True)
                 return
+            # Do not rely on the periodic task engine to notice a new phone:
+            # the buyer should immediately receive the test-workflow ticket.
+            await phone_tickets.sync_phone_tickets(session, only_phone_id=phone.id)
             embed = phone_embed(phone)
 
         embed.title = f"✅ Bought — {embed.title}"
         await self.wizard.complete(interaction, embed)
+        tasks_cog = interaction.client.get_cog("TasksCog")
+        if tasks_cog is not None:
+            pending = tasks_cog.flush_posts()
+            if inspect.isawaitable(pending):
+                await pending
 
 
 class InventoryCog(commands.Cog):
