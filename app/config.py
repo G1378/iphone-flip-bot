@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -114,6 +115,12 @@ class Settings(BaseSettings):
         if not self.vinted_enabled:
             return False
         return bool(self.vinted_proxy_list) or not self.vinted_require_proxy
+
+    @field_validator("extension_discord_user_id", mode="before")
+    @classmethod
+    def _blank_means_unset(cls, value):
+        """`EXTENSION_DISCORD_USER_ID=` (left blank in .env) means "not set", not "an invalid number"."""
+        return None if isinstance(value, str) and not value.strip() else value
 
     @property
     def extension_actor_id(self) -> Optional[int]:

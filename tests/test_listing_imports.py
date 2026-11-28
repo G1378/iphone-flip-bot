@@ -642,3 +642,15 @@ def test_the_api_is_off_without_a_long_enough_key(monkeypatch):
     assert not settings.extension_api_configured                       # nobody to record as the buyer
     monkeypatch.setattr(settings, "extension_discord_user_id", 77)
     assert settings.extension_api_configured and settings.extension_actor_id == 77
+
+
+def test_blank_extension_settings_in_env_do_not_crash_the_bot(monkeypatch):
+    """.env.example once shipped `EXTENSION_DISCORD_USER_ID=` blank, which made the whole bot fail to start."""
+    from app.config import Settings
+    for blank in ("", "   "):
+        assert Settings(_env_file=None, extension_discord_user_id=blank).extension_discord_user_id is None
+    monkeypatch.setenv("EXTENSION_DISCORD_USER_ID", "")
+    monkeypatch.setenv("EXTENSION_API_KEY", "")
+    s = Settings(_env_file=None)
+    assert s.extension_discord_user_id is None and not s.extension_api_configured
+    assert Settings(_env_file=None, extension_discord_user_id="123").extension_discord_user_id == 123

@@ -68,7 +68,7 @@ allow your LAN to reach the port: `sudo ufw allow from 192.168.0.0/16 to any por
 
 1. Copy the `extension` folder to the PC (from a `git pull`, or unzip `flipbot-extension.zip`).
 2. Chrome → `chrome://extensions` → switch on **Developer mode** → **Load unpacked** → choose the `extension` folder.
-3. The options page opens. Enter `http://192.168.1.50:8787` and the key, then **Save and test**. Chrome asks to
+3. The options page opens. Enter ` ` and the key, then **Save and test**. Chrome asks to
    allow the extension to talk to that address: choose **Allow**. You should see "Connected".
 4. Pin the extension (puzzle-piece menu) so the toolbar icon is handy.
 
