@@ -154,20 +154,28 @@ and add the file to the list in `manifest.json` and `background.js`.
 
 ## If tickets stop appearing
 
-Tickets are created by one background loop (every 20 seconds, and straight after a Done press or an extension
-purchase). It used to give up on everything when any single part of it hit a problem, with only a line in the
-log to show for it. Now each stage is separate, so a problem is contained and reported:
+Run **`/tasks doctor`** (admin). It checks everything between "a phone exists" and "its ticket is in `#tasks`" and
+says what's wrong in plain English, with two buttons:
 
-- One phone the engine can't work out is skipped (logged with its `IP-…` id); every other phone still gets its ticket.
-- A ticket Discord refuses doesn't block the ones behind it. It is retried, backed off for 10 minutes after 3
-  failures, and reported in `#notifications` once.
-- A failing job-panel redraw no longer stops tickets being posted.
-- A step that keeps failing posts one `⚠️ Ticket engine problem` message to `#notifications` (at most once an hour
-  per problem), naming the step and the error.
+- **🔧 Fix & post tickets now** repairs what can be repaired safely (duplicate channel registrations, the
+  ticket-number counter, a stopped loop, forgotten back-offs), then posts every ticket that was waiting.
+- **📌 Use this channel for tickets** makes the channel you ran the command in the tickets channel.
 
-To see what's happening: `docker compose logs bot --since 1h | grep -E "Task engine|Could not post|Ticket sync"`.
-Common real causes: the bot lost permission to post in `#tasks` ("Missing Permissions"), or `#tasks` was deleted
-and not recreated (run `/setup-channels`).
+Tickets are created by one background loop (every 20 seconds, and immediately after a Done press or an extension
+purchase). These were the ways it used to fail **silently**, all now fixed or reported:
+
+| Cause | Now |
+|---|---|
+| No tasks channel registered, or it was deleted | Reported in `#notifications` with the fix; `/tasks doctor` → 📌. |
+| Two "tasks" channels registered (left behind when a channel is recreated). This crashed the lookup, and `/setup-channels` too. | The newest wins, replacing a channel retires the old one, and startup repairs existing duplicates. |
+| The ticket-number counter behind existing tickets (restored backup, manual edit) | Detected and corrected automatically; ticket saves are no longer swallowed as a "race". |
+| One phone the engine can't work out | Skipped and logged by `IP-…` id; every other phone still gets its ticket. |
+| One ticket Discord refuses | Doesn't block the ones behind it; backed off after 3 failures and reported once. |
+| A job-panel redraw error | No longer stops tickets being posted. |
+| A step that keeps failing | One `⚠️ Ticket engine problem` message in `#notifications` (at most hourly per problem). |
+
+Logs: `docker compose logs bot --since 1h | grep -E "Task engine|Could not post|Ticket sync"`. At startup the bot
+logs either `Task engine ready: posting tickets to #…` or the exact reason it can't.
 
 ## Limits
 

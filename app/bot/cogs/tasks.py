@@ -4,6 +4,7 @@ import asyncio
 import time
 import datetime as dt
 import logging
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
@@ -16,8 +17,11 @@ from app.bot.embeds import error_embed, success_embed
 from app.bot.pagination import send_paginated
 from app.bot.views import ConfirmView
 from app.db import session_scope
-from app.models.task_models import Task
-from app.services import config_service
+from sqlalchemy import func, select
+
+from app.models.config_models import BotChannel
+from app.models.task_models import OPEN_TASK_STATUSES, Task
+from app.services import config_service, ids
 from app.models.inventory_models import Phone
 from app.services import jobs as jobs_service
 from app.services import part_failures
@@ -486,6 +490,72 @@ def _panel_embed() -> discord.Embed:
 
 
 # ====================================================================== cog
+# ====================================================================== the ticket doctor
+@dataclass
+class Diagnosis:
+    channel_id: Optional[int] = None
+    channel_name: Optional[str] = None
+    channel_problem: Optional[str] = None
+    missing_permissions: list[str] = field(default_factory=list)
+    duplicate_rows: int = 0
+    loop_running: bool = True
+    last_tick: Optional[dict] = None
+    open_tickets: int = 0
+    waiting_to_post: int = 0
+    backed_off: int = 0
+    counter_next: int = 1
+    counter_highest_used: int = 0
+    failing_steps: dict[str, int] = field(default_factory=dict)
+    problems: list[str] = field(default_factory=list)
+
+
+def doctor_embed(d: Diagnosis, notes: Optional[list[str]] = None) -> discord.Embed:
+    ok = not d.problems
+    e = discord.Embed(title="🩺 Ticket doctor", colour=discord.Colour.green() if ok else discord.Colour.red(),
+                      description="✅ Everything looks healthy." if ok else "\n".join(f"• {p}" for p in d.problems)[:3800])
+    where = f"<#{d.channel_id}>" if d.channel_id and not d.channel_problem else (d.channel_problem or "not set up")
+    e.add_field(name="Tasks channel", value=where[:500], inline=False)
+    e.add_field(name="Tickets", value=f"{d.open_tickets} open · {d.waiting_to_post} waiting to post · {d.backed_off} backed off", inline=True)
+    if d.last_tick:
+        t = d.last_tick
+        e.add_field(name="Last engine run", value=f"{t['at']:%H:%M:%S} ({t['seconds']}s) · opened {t['opened']}, closed {t['closed']}", inline=True)
+    else:
+        e.add_field(name="Last engine run", value="none yet since the bot started", inline=True)
+    e.add_field(name="Ticket loop", value="running" if d.loop_running else "STOPPED", inline=True)
+    if notes:
+        e.add_field(name="What I just did", value="\n".join(f"• {n}" for n in notes)[:1000], inline=False)
+    e.set_footer(text="🔧 Fix & post tickets now repairs what it can and posts anything waiting. 📌 Use this channel makes this channel the tickets channel.")
+    return e
+
+
+class DoctorView(discord.ui.View):
+    def __init__(self, cog: "TasksCog", owner_id: int):
+        super().__init__(timeout=600)
+        self.cog, self.owner_id = cog, owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the admin who ran `/tasks doctor` can use these buttons.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Fix & post tickets now", emoji="🔧", style=discord.ButtonStyle.success)
+    async def fix(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        notes = await self.cog.repair()
+        await interaction.followup.send(embed=doctor_embed(await self.cog.diagnose(), notes), ephemeral=True)
+
+    @discord.ui.button(label="Use this channel for tickets", emoji="📌", style=discord.ButtonStyle.primary)
+    async def use_here(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if interaction.guild_id is None or interaction.channel_id is None:
+            await interaction.followup.send("Run this inside a server channel.", ephemeral=True)
+            return
+        await self.cog.adopt_channel(interaction.guild_id, interaction.channel_id)
+        notes = [f"Tickets now post in <#{interaction.channel_id}>"] + await self.cog.repair()
+        await interaction.followup.send(embed=doctor_embed(await self.cog.diagnose(), notes), ephemeral=True)
+
+
 class TasksCog(commands.GroupCog, group_name="tasks"):
     """Task tickets: per-phone checklists and general business to-dos."""
 
@@ -497,6 +567,7 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
         self._step_failures: dict[str, int] = {}                 # step name -> consecutive failed ticks
         self._post_failures: dict[int, tuple[int, float]] = {}   # task id -> (consecutive failures, when it last failed)
         self._alerted: dict[str, float] = {}                     # alert text key -> when it was last sent
+        self.last_tick: Optional[dict] = None                    # what the engine last did (shown by /tasks doctor)
 
     async def cog_load(self) -> None:
         self.bot.add_view(TaskView())
@@ -519,6 +590,7 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
         Each stage is independent: a failure in one is logged, reported in Discord if it keeps happening, and does
         NOT stop the others. Posting tickets in particular must never depend on, say, redrawing a job panel."""
         async with self._tick_lock:
+            started = time.monotonic()
             jobs_cog = self.bot.get_cog("JobsCog")
             stats, plan = None, None
 
@@ -565,6 +637,9 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
             await self._step("posting tickets", self.flush_posts)
             await self._step("overdue notices", self._notify_overdue)
             await self._step("archiving", self._archive_old)
+            self.last_tick = {"at": dt.datetime.now(), "seconds": round(time.monotonic() - started, 1),
+                              "opened": stats.opened if stats else 0, "closed": stats.closed if stats else 0,
+                              "errors": len(stats.errors) if stats else 0}
 
     # ------------------------------------------------------------ keeping problems visible
     async def _step(self, name: str, fn) -> None:
@@ -604,19 +679,120 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
     @engine_loop.before_loop
     async def _before_engine(self) -> None:
         await self.bot.wait_until_ready()
+        await self._startup_check()
 
-    async def _tasks_channel(self) -> Optional[discord.abc.Messageable]:
+    async def _tasks_channel_status(self) -> tuple[Optional[discord.abc.Messageable], Optional[str]]:
+        """-> (channel, None) when tickets can be posted, or (None, a plain-English reason) when they can't."""
         async with session_scope() as session:
             channel_id = await config_service.get_channel_id_by_purpose(session, CHANNEL_PURPOSE)
         if not channel_id:
-            return None
+            return None, "no tasks channel is registered (the bot doesn't know where to post tickets)"
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(channel_id)
-            except discord.HTTPException:
-                return None
+            except discord.NotFound:
+                return None, f"the registered tasks channel (id {channel_id}) no longer exists: it was deleted"
+            except discord.Forbidden:
+                return None, f"I can't see the registered tasks channel (id {channel_id}): I'm missing permissions there"
+            except discord.HTTPException as e:
+                return None, f"Discord wouldn't give me the tasks channel (id {channel_id}): {e}"
+        return channel, None
+
+    async def _tasks_channel(self) -> Optional[discord.abc.Messageable]:
+        channel, _problem = await self._tasks_channel_status()
         return channel
+
+    NO_CHANNEL_HELP = ("Fix: an admin runs `/tasks doctor` in the channel tickets should go in and presses "
+                       "**Use this channel for tickets**.")
+
+    async def _startup_check(self) -> None:
+        """Runs once when the bot is ready: repair what can be repaired safely and say plainly what can't."""
+        try:
+            async with session_scope() as session:
+                fixed = await config_service.dedupe_channel_purposes(session)
+                moved = await ids.resync_sequence(session, "task", Task.internal_id)
+            for purpose, keep, n in fixed:
+                logger.warning("Task engine: %d duplicate '%s' channel registration(s) switched off; using %s", n, purpose, keep)
+            if moved:
+                logger.warning("Task engine: the ticket-number counter was behind existing tickets and has been corrected")
+            channel, problem = await self._tasks_channel_status()
+            if channel is None:
+                logger.warning("Task engine: tickets can't be posted: %s", problem)
+                await self._alert("no-tasks-channel", f"⚠️ **Tickets can't be posted:** {problem}. {self.NO_CHANNEL_HELP}")
+            else:
+                logger.info("Task engine ready: posting tickets to #%s", getattr(channel, "name", channel.id))
+        except Exception:  # noqa: BLE001 - a failed self-check must never stop the engine from starting
+            logger.exception("Task engine startup check failed")
+
+    # ------------------------------------------------------------ /tasks doctor
+    async def diagnose(self) -> Diagnosis:
+        d = Diagnosis()
+        channel, problem = await self._tasks_channel_status()
+        d.channel_problem = problem
+        if channel is not None:
+            d.channel_id, d.channel_name = channel.id, getattr(channel, "name", None)
+            guild, perms_for = getattr(channel, "guild", None), getattr(channel, "permissions_for", None)
+            if guild is not None and perms_for is not None and getattr(guild, "me", None) is not None:
+                perms = perms_for(guild.me)
+                d.missing_permissions = [n for n in ("view_channel", "send_messages", "embed_links", "read_message_history")
+                                         if not getattr(perms, n, True)]
+        async with session_scope() as session:
+            d.duplicate_rows = max(0, (await session.execute(select(func.count(BotChannel.id)).where(
+                BotChannel.purpose == CHANNEL_PURPOSE, BotChannel.active.is_(True)))).scalar_one() - 1)
+            d.open_tickets = (await session.execute(select(func.count(Task.id)).where(Task.status.in_(OPEN_TASK_STATUSES)))).scalar_one()
+            d.waiting_to_post = (await session.execute(select(func.count(Task.id)).where(Task.posted_version < Task.version))).scalar_one()
+            d.counter_next = await ids.next_value(session, "task")
+            d.counter_highest_used = await ids.highest_used(session, "task", Task.internal_id)
+        d.backed_off = len(self._backed_off_ids())
+        d.loop_running = self.engine_loop.is_running() and not self.engine_loop.failed()
+        d.last_tick = self.last_tick
+        d.failing_steps = dict(self._step_failures)
+
+        if problem:
+            d.problems.append(f"Tickets can't be posted: {problem}. Press **📌 Use this channel for tickets** in the channel you want them in.")
+        if d.missing_permissions:
+            d.problems.append("I'm missing permissions in the tasks channel: " + ", ".join(d.missing_permissions) + ". Grant them to the bot's role.")
+        if d.duplicate_rows:
+            d.problems.append(f"{d.duplicate_rows} duplicate tasks-channel registration(s) (left over from recreating a channel). 🔧 Fix switches them off.")
+        if not d.loop_running:
+            d.problems.append("The ticket loop has stopped. 🔧 Fix restarts it.")
+        if d.counter_next <= d.counter_highest_used:
+            d.problems.append(f"The ticket counter is behind (next would be TK-{d.counter_next:06d} but TK-{d.counter_highest_used:06d} exists), "
+                              "so new tickets collide and fail. 🔧 Fix corrects it.")
+        if d.waiting_to_post and not problem:
+            d.problems.append(f"{d.waiting_to_post} ticket(s) are waiting to be posted" + (f", {d.backed_off} that Discord keeps refusing" if d.backed_off else "") + ".")
+        for step, n in d.failing_steps.items():
+            d.problems.append(f"Engine step '{step}' has failed {n} time(s) in a row (see the bot log).")
+        return d
+
+    async def adopt_channel(self, guild_id: int, channel_id: int) -> None:
+        async with session_scope() as session:
+            await config_service.add_channel(session, guild_id, channel_id, CHANNEL_PURPOSE)
+        self._panel_checked = False        # post the control panel there too
+
+    async def repair(self) -> list[str]:
+        """Everything that can be fixed without asking: duplicates, the counter, the loop, forgotten backoffs. Then
+        run the engine so anything waiting is posted straight away."""
+        notes: list[str] = []
+        async with session_scope() as session:
+            for purpose, keep, n in await config_service.dedupe_channel_purposes(session):
+                notes.append(f"Switched off {n} duplicate '{purpose}' channel registration(s)")
+            if await ids.resync_sequence(session, "task", Task.internal_id):
+                notes.append("Corrected the ticket-number counter")
+        if self._post_failures or self._step_failures:
+            notes.append("Cleared the failure back-off so every ticket is retried now")
+        self._post_failures.clear()
+        self._step_failures.clear()
+        self._alerted.clear()
+        if not self.engine_loop.is_running() or self.engine_loop.failed():
+            self.engine_loop.restart()
+            notes.append("Restarted the ticket loop")
+        await self.engine_tick()
+        async with session_scope() as session:
+            waiting = (await session.execute(select(func.count(Task.id)).where(Task.posted_version < Task.version))).scalar_one()
+        notes.append("All tickets posted" if not waiting else f"{waiting} ticket(s) still waiting (see the problems above)")
+        return notes
 
     POST_RETRY_AFTER = 600.0   # a ticket Discord keeps refusing is retried this often (seconds), not every tick
     POST_GIVE_UP_AFTER = 3     # consecutive refusals before it is backed off and reported
@@ -633,9 +809,14 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
         backed off (and reported) while everything queued behind it carries on. A rate limit (429) is different:
         that applies to every ticket, so the run stops there and the rest go out next tick."""
         async with self._post_lock:
-            channel = await self._tasks_channel()
+            channel, problem = await self._tasks_channel_status()
             if channel is None:
-                return  # channel not set up yet; tickets stay queued
+                async with session_scope() as session:
+                    waiting = len(await tasks_service.tasks_needing_post(session, limit=1))
+                if waiting:       # tickets exist but have nowhere to go: this used to be completely silent
+                    logger.warning("Tickets are waiting but can't be posted: %s", problem)
+                    await self._alert("no-tasks-channel", f"⚠️ **Tickets are waiting but can't be posted:** {problem}. {self.NO_CHANNEL_HELP}")
+                return
             async with session_scope() as session:
                 pending = await tasks_service.tasks_needing_post(session, exclude_ids=self._backed_off_ids())
                 labels = await tasks_service.phone_labels(session, {t.phone_id for t in pending if t.phone_id})
@@ -759,6 +940,12 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
             await config_service.set_setting(session, _PANEL_SETTING, str(msg.id))
 
     # ------------------------------------------------------------ commands
+    @app_commands.command(name="doctor", description="[Admin] Tickets not appearing? Find out why and fix it")
+    @require_admin()
+    async def doctor(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.followup.send(embed=doctor_embed(await self.diagnose()), view=DoctorView(self, interaction.user.id), ephemeral=True)
+
     @app_commands.command(name="add", description="Create a general ticket (phone tickets are automatic)")
     @app_commands.describe(title="What needs doing", description="Details", priority="How urgent",
                            due="2026-11-03, 3d, today or tomorrow",

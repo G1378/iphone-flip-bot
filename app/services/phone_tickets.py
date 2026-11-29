@@ -44,7 +44,7 @@ from app.models.enums import FaultStatus, RepairPartLineStatus, TestOutcome
 from app.models.inventory_models import Part, Phone, PhoneFault, TestResult
 from app.models.repair_models import Repair, RepairPart
 from app.models.task_models import OPEN_TASK_STATUSES, JobChannel, PhoneTicketOverride, Task
-from app.services import config_service, cosmetics
+from app.services import config_service, cosmetics, ids
 from app.services import part_failures
 from app.services import parts as parts_service
 from app.services import phones as phones_service
@@ -579,19 +579,30 @@ async def _open(session: AsyncSession, phone: Phone, spec: TicketSpec, job: Opti
     # A phone that already has a job channel is already being worked on, so its
     # next step's ticket opens "in progress" rather than "to do".
     status = "BLOCKED" if spec.waiting_reason else ("IN_PROGRESS" if job else "TODO")
-    try:
-        async with session.begin_nested():
-            task = await tasks_service.new_task(
-                session, title=spec.title, description=spec.body, category=STAGE_CATEGORY[spec.stage],
-                scope="PHONE", priority=spec.priority, phone_id=phone.id, stage=spec.stage,
-                status=status, assignee_discord_id=job.created_by_discord_id if job else None,
-                blocked_reason=spec.waiting_reason, system_blocked=bool(spec.waiting_reason),
-                due_date=(dt.date.today() + dt.timedelta(days=spec.due_days)) if spec.due_days else None,
-                content_hash=spec.content_hash(),
-            )
-        return task
-    except IntegrityError:
-        return None  # another writer opened it first: the one-ticket-per-phone index held
+    for attempt in (1, 2):
+        try:
+            async with session.begin_nested():
+                return await tasks_service.new_task(
+                    session, title=spec.title, description=spec.body, category=STAGE_CATEGORY[spec.stage],
+                    scope="PHONE", priority=spec.priority, phone_id=phone.id, stage=spec.stage,
+                    status=status, assignee_discord_id=job.created_by_discord_id if job else None,
+                    blocked_reason=spec.waiting_reason, system_blocked=bool(spec.waiting_reason),
+                    due_date=(dt.date.today() + dt.timedelta(days=spec.due_days)) if spec.due_days else None,
+                    content_hash=spec.content_hash(),
+                )
+        except IntegrityError as e:
+            already = (await session.execute(
+                select(Task.id).where(Task.phone_id == phone.id, Task.status.in_(OPEN_TASK_STATUSES)).limit(1))).first()
+            if already is not None:
+                return None   # a genuine race: another writer opened it first and the one-ticket-per-phone index held
+            # Anything else is a real problem (it used to be swallowed as if it were that race, so the ticket just
+            # never appeared). The usual cause is the ticket-number counter being behind the tickets that exist.
+            if attempt == 2:
+                raise
+            logger.error("Ticket for %s could not be saved (%s). Re-syncing the ticket counter and retrying once.",
+                         phone.internal_id, getattr(e, "orig", e))
+            await ids.resync_sequence(session, "task", Task.internal_id)
+    return None
 
 
 def _apply_spec(task: Task, spec: TicketSpec, job: Optional[JobChannel] = None) -> bool:

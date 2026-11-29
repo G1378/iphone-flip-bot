@@ -197,17 +197,48 @@ async def list_authorized_users(session: AsyncSession) -> Sequence[AuthorizedUse
 # ----------------------------------------------------------------------
 # Channels
 # ----------------------------------------------------------------------
+# Purposes that can legitimately have several channels. Every other purpose ("tasks", "inventory" ...) has exactly one.
+MULTI_CHANNEL_PURPOSES = ("general", "notifications", "sales")
+
+
 async def add_channel(session: AsyncSession, guild_id: int, channel_id: int, purpose: str = "general") -> BotChannel:
     existing = (await session.execute(select(BotChannel).where(BotChannel.channel_id == channel_id))).scalar_one_or_none()
     if existing:
         existing.active = True
         existing.purpose = purpose
-        await session.flush()
-        return existing
-    row = BotChannel(guild_id=guild_id, channel_id=channel_id, purpose=purpose)
-    session.add(row)
+        row = existing
+    else:
+        row = BotChannel(guild_id=guild_id, channel_id=channel_id, purpose=purpose)
+        session.add(row)
     await session.flush()
+    if purpose not in MULTI_CHANNEL_PURPOSES:
+        # Registering a channel for a one-channel purpose REPLACES the old one. Leaving the old (often deleted)
+        # channel's row active made two rows for the purpose and broke every lookup of it.
+        stale = (await session.execute(select(BotChannel).where(
+            BotChannel.purpose == purpose, BotChannel.active.is_(True), BotChannel.id != row.id))).scalars().all()
+        for old in stale:
+            old.active = False
+        await session.flush()
     return row
+
+
+async def dedupe_channel_purposes(session: AsyncSession) -> list[tuple[str, int, int]]:
+    """Repair a database that already has two active channels for a one-channel purpose (it happens when a deleted
+    channel is recreated). The newest registration wins. Returns [(purpose, channel kept, channels switched off)]."""
+    rows = (await session.execute(select(BotChannel).where(BotChannel.active.is_(True)).order_by(BotChannel.id))).scalars().all()
+    by_purpose: dict[str, list[BotChannel]] = {}
+    for r in rows:
+        if r.purpose not in MULTI_CHANNEL_PURPOSES:
+            by_purpose.setdefault(r.purpose, []).append(r)
+    fixed = []
+    for purpose, group in by_purpose.items():
+        if len(group) > 1:
+            keep = group[-1]
+            for old in group[:-1]:
+                old.active = False
+            fixed.append((purpose, keep.channel_id, len(group) - 1))
+    await session.flush()
+    return fixed
 
 
 async def notification_channel_ids(session: AsyncSession) -> list[int]:
@@ -220,12 +251,12 @@ async def notification_channel_ids(session: AsyncSession) -> list[int]:
 
 
 async def get_channel_id_by_purpose(session: AsyncSession, purpose: str) -> Optional[int]:
-    row = (
-        await session.execute(
-            select(BotChannel.channel_id).where(BotChannel.purpose == purpose, BotChannel.active.is_(True))
-        )
-    ).scalar_one_or_none()
-    return row
+    """The channel registered for a purpose. If more than one is somehow active, the newest wins (this used to
+    raise, which silently stopped everything that posts to that channel)."""
+    return (await session.execute(
+        select(BotChannel.channel_id).where(BotChannel.purpose == purpose, BotChannel.active.is_(True))
+        .order_by(BotChannel.id.desc()).limit(1)
+    )).scalars().first()
 
 
 async def all_registered_channels(session: AsyncSession) -> Sequence[BotChannel]:

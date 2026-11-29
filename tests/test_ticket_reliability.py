@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import discord
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.bot import import_cards
 from app.bot.cogs import tasks as tasks_cog
+from app.models.config_models import BotChannel, IdSequence
 from app.models.task_models import Task
 from app.services import config_service, listing_imports as li, phone_tickets
 from tests.test_listing_imports import VINTED, req
@@ -328,3 +329,240 @@ async def test_donors_and_parts_refresh_tickets_but_do_not_claim_a_phone_ticket(
     assert ticks["n"] == 2, "a new order or donor can change what other phones are waiting for"
     assert donor.ticket is None and part.ticket is None
     assert not any("Run the tests" in (m.embed.title or "") for m in channel.live), "a donor or order is not a phone to test"
+
+
+# ================================================================== "the ticket never showed up": the tasks channel
+async def _no_panel(cog):
+    """The pinned control panel isn't what's under test (and the fake message can't be pinned)."""
+    async def nothing():
+        cog._panel_checked = True
+
+    cog._ensure_panel = nothing
+
+
+async def _notify_into(cog):
+    alerts = []
+
+    async def notify(text):
+        alerts.append(text)
+
+    cog.bot._notify_channels = notify
+    return alerts
+
+
+def _channel_gone(cog, how=discord.NotFound):
+    cog.bot.get_channel = lambda _id: None
+
+    async def fetch(_id):
+        raise how(_Resp(404 if how is discord.NotFound else 403), "Unknown Channel")
+
+    cog.bot.fetch_channel = fetch
+
+
+async def test_two_active_tasks_channels_no_longer_stop_every_ticket(world, actor_id):
+    """What /setup-channels used to leave behind after a deleted channel was recreated: the old row stayed active,
+    the lookup found two and raised, and nothing was ever posted (and /setup-channels itself then crashed too)."""
+    cog, channel, scope = world
+    async with scope() as s:
+        s.add(BotChannel(guild_id=1, channel_id=999000111, purpose="tasks", active=True))   # a second, direct row
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    assert len(channel.live) == 1
+    async with scope() as s:
+        assert await config_service.get_channel_id_by_purpose(s, "tasks") == 999000111, "the newest registration wins"
+
+
+async def test_registering_a_replacement_channel_retires_the_old_one(session):
+    await config_service.add_channel(session, 1, 111, "inventory")
+    await config_service.add_channel(session, 1, 222, "inventory")      # the old one was deleted and recreated
+    active = (await session.execute(select(BotChannel.channel_id).where(BotChannel.purpose == "inventory", BotChannel.active.is_(True)))).scalars().all()
+    assert active == [222]
+    await config_service.add_channel(session, 1, 301, "notifications")
+    await config_service.add_channel(session, 1, 302, "notifications")  # these ARE allowed to be several
+    assert sorted(await config_service.notification_channel_ids(session)) == [301, 302]
+
+
+async def test_existing_duplicates_are_repaired(session):
+    for cid in (10, 20, 30):
+        session.add(BotChannel(guild_id=1, channel_id=cid, purpose="finance", active=True))
+    session.add(BotChannel(guild_id=1, channel_id=41, purpose="notifications", active=True))
+    session.add(BotChannel(guild_id=1, channel_id=42, purpose="notifications", active=True))
+    await session.flush()
+    assert await config_service.dedupe_channel_purposes(session) == [("finance", 30, 2)]
+    assert await config_service.get_channel_id_by_purpose(session, "finance") == 30
+    assert len(await config_service.notification_channel_ids(session)) == 2
+    assert await config_service.dedupe_channel_purposes(session) == []
+
+
+async def test_no_tasks_channel_is_reported_with_the_fix_not_silent(world, actor_id):
+    cog, channel, scope = world
+    await _no_panel(cog)
+    alerts = await _notify_into(cog)
+    async with scope() as s:
+        await s.execute(update(BotChannel).values(active=False))
+    await _buy_phone(scope, actor_id)
+    for _ in range(3):
+        await cog.engine_tick()
+    assert channel.live == []
+    assert len(alerts) == 1, "said once, not every 20 seconds"
+    assert "no tasks channel is registered" in alerts[0] and "/tasks doctor" in alerts[0]
+
+    await cog.adopt_channel(1, CHANNEL_ID)                     # the admin presses "Use this channel for tickets"
+    await cog.engine_tick()
+    assert len(channel.live) == 1 and "Run the tests" in channel.live[0].embed.title
+
+
+async def test_a_deleted_tasks_channel_is_reported(world, actor_id):
+    cog, channel, scope = world
+    alerts = await _notify_into(cog)
+    _channel_gone(cog)
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    assert len(alerts) == 1 and "no longer exists" in alerts[0]
+
+
+async def test_a_channel_the_bot_cannot_see_is_reported(world, actor_id):
+    cog, channel, scope = world
+    alerts = await _notify_into(cog)
+    _channel_gone(cog, discord.Forbidden)
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    assert len(alerts) == 1 and "missing permissions" in alerts[0]
+
+
+async def test_startup_repairs_what_it_safely_can_and_reports_what_it_cannot(world, actor_id):
+    cog, channel, scope = world
+    alerts = await _notify_into(cog)
+    async with scope() as s:
+        s.add(BotChannel(guild_id=1, channel_id=555, purpose="tasks", active=True))
+    await cog._startup_check()
+    async with scope() as s:
+        active = (await s.execute(select(BotChannel.channel_id).where(BotChannel.purpose == "tasks", BotChannel.active.is_(True)))).scalars().all()
+    assert active == [555] and alerts == []
+
+    _channel_gone(cog)
+    await cog._startup_check()
+    assert len(alerts) == 1 and "no longer exists" in alerts[0]
+
+
+# ================================================================== a ticket the database refuses
+async def test_a_ticket_number_counter_that_fell_behind_no_longer_blocks_every_new_ticket(world, actor_id):
+    """Restored backup / manual edit / import: the TK counter is behind the tickets that exist, every new ticket
+    collides, and the old code swallowed that as 'another writer got there first', so tickets silently never came."""
+    cog, channel, scope = world
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()                                              # TK-000001 exists
+    async with scope() as s:
+        row = (await s.execute(select(IdSequence).where(IdSequence.prefix == "TK"))).scalar_one()
+        row.next_value = 1                                               # ... but the counter says 1 again
+    second = await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    async with scope() as s:
+        t = (await s.execute(select(Task).where(Task.phone_id == second))).scalar_one()
+    assert t.internal_id == "TK-000002"
+    assert len(channel.live) == 2
+
+
+async def test_the_counter_is_corrected_at_startup_too(world, actor_id):
+    cog, channel, scope = world
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    async with scope() as s:
+        (await s.execute(select(IdSequence).where(IdSequence.prefix == "TK"))).scalar_one().next_value = 1
+    await cog._startup_check()
+    async with scope() as s:
+        assert (await s.execute(select(IdSequence.next_value).where(IdSequence.prefix == "TK"))).scalar_one() == 2
+
+
+# ================================================================== /tasks doctor
+def _loop(cog, monkeypatch, running=True):
+    calls = []
+    monkeypatch.setattr(cog.engine_loop, "is_running", lambda: running)
+    monkeypatch.setattr(cog.engine_loop, "failed", lambda: False)
+    monkeypatch.setattr(cog.engine_loop, "restart", lambda: calls.append("restart"))
+    return calls
+
+
+async def test_the_doctor_says_all_is_well_when_it_is(world, actor_id, monkeypatch):
+    cog, channel, scope = world
+    _loop(cog, monkeypatch)
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    d = await cog.diagnose()
+    assert d.problems == [] and d.open_tickets == 1 and d.waiting_to_post == 0 and d.channel_id == channel.id
+    e = tasks_cog.doctor_embed(d)
+    assert "healthy" in e.description and e.colour == discord.Colour.green()
+
+
+async def test_the_doctor_finds_a_missing_channel_and_the_fix_button_logic_posts_the_waiting_tickets(world, actor_id, monkeypatch):
+    cog, channel, scope = world
+    await _no_panel(cog)
+    _loop(cog, monkeypatch)
+    await _notify_into(cog)
+    async with scope() as s:
+        await s.execute(update(BotChannel).values(active=False))
+    await _buy_phone(scope, actor_id)
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+
+    d = await cog.diagnose()
+    assert d.waiting_to_post == 2 and d.open_tickets == 2
+    assert any("Use this channel for tickets" in p for p in d.problems)
+    assert tasks_cog.doctor_embed(d).colour == discord.Colour.red()
+
+    await cog.adopt_channel(1, CHANNEL_ID)
+    notes = await cog.repair()
+    assert len(channel.live) == 2 and "All tickets posted" in notes
+    assert (await cog.diagnose()).problems == []
+
+
+async def test_the_doctor_finds_and_repairs_the_counter_duplicates_and_stopped_loop(world, actor_id, monkeypatch):
+    cog, channel, scope = world
+    calls = _loop(cog, monkeypatch, running=False)
+    await _buy_phone(scope, actor_id)
+    await cog.engine_tick()
+    async with scope() as s:
+        s.add(BotChannel(guild_id=1, channel_id=777, purpose="tasks", active=True))
+        (await s.execute(select(IdSequence).where(IdSequence.prefix == "TK"))).scalar_one().next_value = 1
+    d = await cog.diagnose()
+    text = " ".join(d.problems)
+    assert "loop has stopped" in text and "counter is behind" in text and "duplicate" in text
+
+    notes = await cog.repair()
+    assert calls == ["restart"] and any("counter" in n for n in notes) and any("duplicate" in n for n in notes)
+    _loop(cog, monkeypatch, running=True)
+    assert (await cog.diagnose()).problems == []
+
+
+async def test_the_doctor_flags_missing_permissions(world, actor_id, monkeypatch):
+    cog, channel, scope = world
+    _loop(cog, monkeypatch)
+
+    class Perms:
+        view_channel, send_messages, embed_links, read_message_history = True, False, False, True
+
+    channel.guild = type("G", (), {"me": object()})()
+    channel.permissions_for = lambda me: Perms()
+    d = await cog.diagnose()
+    assert d.missing_permissions == ["send_messages", "embed_links"]
+    assert any("send_messages" in p for p in d.problems)
+
+
+async def test_the_doctor_repair_clears_a_ticket_that_was_backed_off(world, actor_id, monkeypatch):
+    cog, channel, scope = world
+    _loop(cog, monkeypatch)
+    await _buy_phone(scope, actor_id)
+    real_send, broken = channel.send, {"on": True}
+
+    async def send(embed=None, view=None):
+        if broken["on"]:
+            raise http_error(400, "Invalid Form Body")
+        return await real_send(embed=embed, view=view)
+
+    monkeypatch.setattr(channel, "send", send)
+    for _ in range(4):
+        await cog.engine_tick()
+    assert (await cog.diagnose()).backed_off == 1 and channel.live == []
+    broken["on"] = False                                    # whatever it was has been fixed
+    await cog.repair()                                      # "Fix & post tickets now" retries immediately
+    assert len(channel.live) == 1
