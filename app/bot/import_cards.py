@@ -7,7 +7,7 @@ import discord
 
 from app.bot.deal_cards import _resolve_channel
 from app.db import session_scope
-from app.services import config_service
+from app.services import config_service, listing_imports
 from app.services.listing_imports import ImportResult
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,11 @@ def import_embed(result: ImportResult) -> discord.Embed:
     e.add_field(name="From", value=result.site_label, inline=True)
     if result.kind == "PHONE":
         e.add_field(name="Type", value="Repair" if result.acquisition == "REPAIR" else "Resale", inline=True)
-        e.add_field(name="Next", value=f"`/phone {result.internal_id}`", inline=True)
+        if result.ticket:
+            where = f" in <#{result.ticket['channel_id']}>" if result.ticket.get("channel_id") else " (will appear in the tasks channel)"
+            e.add_field(name="🎫 Ticket", value=f"`{result.ticket['id']}` {result.ticket['title']}{where}", inline=False)
+        else:
+            e.add_field(name="🎫 Ticket", value="Not opened yet: the ticket engine will create it within a minute.", inline=False)
     elif result.kind == "DONOR":
         e.add_field(name="Next", value=f"`/teardown` when it arrives (`{result.internal_id}`)", inline=True)
     elif result.received:
@@ -58,3 +62,22 @@ async def post_import(bot, result: ImportResult) -> bool:
             logger.warning("Could not post import %s to channel %s: %s", result.internal_id, channel_id, e)
     logger.warning("No Discord channel to announce import %s in (run /setup-channels).", result.internal_id)
     return False
+
+
+async def announce_import(bot, result: ImportResult) -> None:
+    """What happens after the extension logs a purchase, mirroring what /buy ends up doing: the ticket engine runs
+    NOW (so the phone's ticket appears in the tasks channel at once, not on the next 20-second loop), then the
+    confirmation says which ticket was opened."""
+    tasks_cog = bot.get_cog("TasksCog")
+    if tasks_cog is not None:
+        try:
+            await tasks_cog.engine_tick()      # also refreshes tickets that a new order or received parts can change
+        except Exception:  # noqa: BLE001 - engine_tick isolates its own steps; this is the last line of defence
+            logger.exception("Ticket engine failed after import %s", result.internal_id)
+    if result.kind == "PHONE":
+        try:
+            async with session_scope() as session:
+                result.ticket = await listing_imports.open_ticket_for(session, result.internal_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not look up the ticket for %s", result.internal_id)
+    await post_import(bot, result)

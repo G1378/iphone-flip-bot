@@ -302,9 +302,13 @@ async def summary_counts(session: AsyncSession) -> dict:
 
 
 # ---------------------------------------------------------------- Discord bookkeeping queries
-async def tasks_needing_post(session: AsyncSession, limit: int = 15) -> Sequence[Task]:
-    stmt = select(Task).where(Task.posted_version < Task.version).order_by(Task.id).limit(limit)
-    return (await session.execute(stmt)).scalars().all()
+async def tasks_needing_post(session: AsyncSession, limit: int = 15, exclude_ids: Sequence[int] = ()) -> Sequence[Task]:
+    """Tickets whose Discord message is missing or out of date, oldest first. `exclude_ids` are tickets Discord keeps
+    refusing: they're skipped for now so they can't hog the batch and starve everything queued behind them."""
+    stmt = select(Task).where(Task.posted_version < Task.version)
+    if exclude_ids:
+        stmt = stmt.where(Task.id.not_in(list(exclude_ids)))
+    return (await session.execute(stmt.order_by(Task.id).limit(limit))).scalars().all()
 
 
 async def tasks_overdue_unnotified(session: AsyncSession) -> Sequence[Task]:

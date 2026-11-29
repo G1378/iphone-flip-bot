@@ -292,6 +292,7 @@
       const lines = [];
       if (r.kind === "PART" && !r.received) lines.push(`Ordered. Run /receive ${r.internal_id} when it arrives.`);
       if (r.kind === "PART" && r.received) lines.push(`In stock: ${r.part_ids.join(", ")}`);
+      if (r.kind === "PHONE") lines.push("Its ticket is being opened in your tasks channel.");
       if (r.kind === "DONOR") lines.push("Run /teardown when it arrives.");
       if (r.closed_deal_id) lines.push(`Buy-page deal #${r.closed_deal_id} marked as bought.`);
       if (r.photos_queued) lines.push(`${r.photos_queued} photo${r.photos_queued === 1 ? "" : "s"} saving in the background.`);

@@ -7,7 +7,7 @@ import discord
 from discord.ext import commands
 
 from app.bot.deal_cards import post_deal_cards, refresh_card
-from app.bot.import_cards import post_import
+from app.bot.import_cards import announce_import
 from app.bot.autodefer import AutoDeferTree, install_send_message_fallback, monitor_event_loop_lag
 from app.config import settings
 from app.db import session_scope
@@ -94,7 +94,7 @@ class FlipBot(commands.Bot):
         api = ExtensionApi(
             api_key=settings.extension_api_key.strip(), actor_id=settings.extension_actor_id,
             host=settings.extension_api_host, port=settings.extension_api_port,
-            on_imported=self._after_extension_import, on_deal_closed=lambda alert_id: self._refresh_deals([alert_id]),
+            on_imported=lambda result: announce_import(self, result), on_deal_closed=lambda alert_id: self._refresh_deals([alert_id]),
         )
         try:
             await api.start()
@@ -102,15 +102,6 @@ class FlipBot(commands.Bot):
             logger.error("Browser extension API could not start on port %s: %s", settings.extension_api_port, e)
             return
         self.extension_api = api
-
-    async def _after_extension_import(self, result) -> None:
-        """Announce the purchase and immediately surface its first phone-workflow ticket."""
-        await post_import(self, result)
-        if result.kind != "PHONE":
-            return
-        tasks_cog = self.get_cog("TasksCog")
-        if tasks_cog is not None:
-            await tasks_cog.flush_posts()
 
     async def _notify_channels(self, message: str) -> None:
         async with session_scope() as session:

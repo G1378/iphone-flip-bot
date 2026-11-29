@@ -34,11 +34,11 @@ from app.models.enums import AcquisitionType, DealStatus, InventoryEventType
 from app.models.import_models import ListingImport
 from app.models.inventory_models import Phone
 from app.models.pricing_models import DealAlert
+from app.models.task_models import OPEN_TASK_STATUSES, Task
 from app.services import config_service, deal_queue
 from app.services import donors as donors_service
 from app.services import orders as orders_service
 from app.services import phones as phones_service
-from app.services import phone_tickets
 from app.services.events import log_event
 
 MAX_KEY_LEN = 320
@@ -359,12 +359,15 @@ class ImportResult:
     closed_deal_id: Optional[int] = None
     photo_urls: list[str] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
+    # The phone's ticket, filled in by the bot once the ticket engine has run (see app/bot/import_cards.py):
+    # {"id": "TK-000012", "title": "...", "channel_id": 123 or None}. None for items that don't get a ticket.
+    ticket: Optional[dict[str, Any]] = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"import_id": self.import_id, "kind": self.kind, "internal_id": self.internal_id, "label": self.label,
                 "site": self.site_label, "total_paid": str(self.total_paid), "acquisition": self.acquisition,
                 "part_ids": self.part_ids, "received": self.received, "closed_deal_id": self.closed_deal_id,
-                "photos_queued": len(self.photo_urls)}
+                "photos_queued": len(self.photo_urls), "ticket": self.ticket["id"] if self.ticket else None}
 
 
 # ---------------------------------------------------------------------------------- duplicates
@@ -538,10 +541,6 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
         row.entity_type, row.entity_id = "PHONE", phone.internal_id
         result.internal_id, result.label, result.acquisition = phone.internal_id, phone.display_name(), acq.value
         result.closed_deal_id = await _close_matching_deal(session, key, phone, actor_discord_id, total_paid)
-        # The browser import bypasses Discord's intake wizard, so create the
-        # same first workflow task now rather than waiting for the background
-        # task engine to notice a newly purchased device.
-        await phone_tickets.sync_phone_tickets(session, only_phone_id=phone.id)
 
     elif req.kind == "DONOR":
         donor = await donors_service.buy_donor(session, donors_service.BuyDonorInput(
@@ -575,6 +574,17 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
 
     await session.flush()
     return result
+
+
+async def open_ticket_for(session: AsyncSession, phone_internal_id: str) -> Optional[dict[str, Any]]:
+    """The open ticket for this phone (the automatic one: "Run the tests", "Swap parts" ...), if the ticket engine has made it."""
+    row = (await session.execute(
+        select(Task).join(Phone, Phone.id == Task.phone_id)
+        .where(Phone.internal_id == phone_internal_id, Task.status.in_(OPEN_TASK_STATUSES)).order_by(Task.id.desc()).limit(1)
+    )).scalars().first()
+    if row is None:
+        return None
+    return {"id": row.internal_id, "title": row.title, "channel_id": row.discord_channel_id if row.discord_message_id else None}
 
 
 async def record_photos(session: AsyncSession, import_id: int, files: list[str]) -> None:

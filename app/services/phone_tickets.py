@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import logging
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -50,6 +51,8 @@ from app.services import phones as phones_service
 from app.services import repairs as repairs_service
 from app.services import tasks as tasks_service
 from app.services.events import log_event
+
+logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = ("COMPLETE", "SCRAPPED")
 ACTIVE_REPAIR_STATUSES = ("PLANNED", "PARTS_RESERVED", "IN_PROGRESS")
@@ -546,6 +549,9 @@ class SyncStats:
     # Handed to the job-channel panels so they are built from the same data as the tickets.
     situations: dict[int, Situation] = field(default_factory=dict)
     ctx: Optional[Context] = None
+    # (phone internal id, "ExcType: message") for every phone that could not be handled this time. One phone's
+    # problem is recorded here and skipped; it never stops the other phones getting their tickets.
+    errors: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
@@ -610,6 +616,29 @@ def _apply_spec(task: Task, spec: TicketSpec, job: Optional[JobChannel] = None) 
     return changed
 
 
+async def _sync_one(session: AsyncSession, phone: Phone, ctx: Context, task: Optional[Task],
+                    job: Optional[JobChannel], stats: SyncStats) -> None:
+    """Bring ONE phone's ticket in line with where the phone really is."""
+    sit = assess(phone, ctx)
+    spec = spec_for(sit, ctx) if sit else None
+    if sit:
+        stats.situations[phone.id] = sit
+    if spec is None:
+        if task:
+            await _close(session, task, "step finished")
+            stats.closed += 1
+        return
+    if task and task.stage != spec.stage:
+        await _close(session, task, f"{task.stage} finished")
+        stats.closed += 1
+        task = None
+    if task is None:
+        if await _open(session, phone, spec, job):
+            stats.opened += 1
+    elif _apply_spec(task, spec, job):
+        stats.updated += 1
+
+
 async def sync_phone_tickets(session: AsyncSession, only_phone_id: Optional[int] = None) -> SyncStats:
     stats = SyncStats()
     phones = await load_phones(session, only_phone_id)
@@ -626,32 +655,26 @@ async def sync_phone_tickets(session: AsyncSession, only_phone_id: Optional[int]
 
     seen: set[int] = set()
     for phone in phones:
-        seen.add(phone.id)
-        sit = assess(phone, ctx)
-        spec = spec_for(sit, ctx) if sit else None
-        if sit:
-            stats.situations[phone.id] = sit
-        task = open_tasks.get(phone.id)
-        if spec is None:
-            if task:
-                await _close(session, task, "step finished")
-                stats.closed += 1
-            continue
-        if task and task.stage != spec.stage:
-            await _close(session, task, f"{task.stage} finished")
-            stats.closed += 1
-            task = None
-        if task is None:
-            if await _open(session, phone, spec, jobs.get(phone.id)):
-                stats.opened += 1
-        elif _apply_spec(task, spec, jobs.get(phone.id)):
-            stats.updated += 1
+        seen.add(phone.id)     # even if it errors below: an error must never read as "no longer needs attention"
+        try:
+            # A savepoint per phone: if this phone fails, only its own changes are undone.
+            async with session.begin_nested():
+                await _sync_one(session, phone, ctx, open_tasks.get(phone.id), jobs.get(phone.id), stats)
+        except Exception as e:  # noqa: BLE001 - one odd phone must not stop everyone else's tickets
+            logger.exception("Ticket sync failed for %s", phone.internal_id)
+            stats.errors.append((phone.internal_id, f"{type(e).__name__}: {e}"))
+            stats.situations.pop(phone.id, None)
 
     # Phones that are no longer loaded (completed, scrapped, or listed and healthy)
     for phone_id, task in open_tasks.items():
         if phone_id not in seen:
-            await _close(session, task, "phone no longer needs attention")
-            stats.closed += 1
+            try:
+                async with session.begin_nested():
+                    await _close(session, task, "phone no longer needs attention")
+                stats.closed += 1
+            except Exception as e:  # noqa: BLE001
+                logger.exception("Could not close ticket %s", task.internal_id)
+                stats.errors.append((task.internal_id, f"{type(e).__name__}: {e}"))
     await session.flush()
     return stats
 

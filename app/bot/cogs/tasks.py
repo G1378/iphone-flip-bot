@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import datetime as dt
 import logging
 from decimal import Decimal, InvalidOperation
@@ -78,6 +79,25 @@ def build_task_embed(task: Task, phone_label: Optional[tuple[str, str]] = None, 
     else:
         kind = "recurring/template" if task.template_id else "manual ticket"
     e.set_footer(text=f"{task.internal_id} · {kind}")
+    return _fit_embed(e)
+
+
+EMBED_BUDGET = 5900     # Discord rejects an embed over 6000 characters in total; a ticket that long would never post
+
+
+def _fit_embed(e: discord.Embed) -> discord.Embed:
+    """Trim the description (then the notes) so the whole embed fits. A ticket Discord rejects is a ticket that never
+    appears, so it's better to cut the tail of a long description than to lose the ticket."""
+    excess = len(e) - EMBED_BUDGET
+    if excess > 0 and e.description:
+        keep = max(200, len(e.description) - excess - 1)
+        e.description = e.description[:keep].rstrip() + "…"
+        excess = len(e) - EMBED_BUDGET
+    if excess > 0:
+        for i, f in enumerate(e.fields):
+            if f.name == "Notes":
+                e.set_field_at(i, name=f.name, value="…" + f.value[-max(100, len(f.value) - excess - 1):], inline=f.inline)
+                break
     return e
 
 
@@ -474,6 +494,9 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
         self._post_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
         self._panel_checked = False
+        self._step_failures: dict[str, int] = {}                 # step name -> consecutive failed ticks
+        self._post_failures: dict[int, tuple[int, float]] = {}   # task id -> (consecutive failures, when it last failed)
+        self._alerted: dict[str, float] = {}                     # alert text key -> when it was last sent
 
     async def cog_load(self) -> None:
         self.bot.add_view(TaskView())
@@ -491,29 +514,92 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
 
     async def engine_tick(self) -> None:
         """Work out every phone's current step, then bring the channel in line.
-        Also called straight after a Done press so the next ticket appears at once."""
+        Also called straight after a Done press (and a browser-extension purchase) so tickets appear at once.
+
+        Each stage is independent: a failure in one is logged, reported in Discord if it keeps happening, and does
+        NOT stop the others. Posting tickets in particular must never depend on, say, redrawing a job panel."""
         async with self._tick_lock:
-            try:
-                jobs_cog = self.bot.get_cog("JobsCog")
-                plan = None
+            jobs_cog = self.bot.get_cog("JobsCog")
+            stats, plan = None, None
+
+            # 1. Decide each phone's ticket (database only). A bad phone is skipped, not fatal (see sync_phone_tickets).
+            async def decide():
+                nonlocal stats, plan
                 async with session_scope() as session:
                     stats = await phone_tickets.sync_phone_tickets(session)
-                    recurring = await tasks_service.reconcile_recurring(session)
+                    recurring = 0
+                    try:
+                        async with session.begin_nested():
+                            recurring = await tasks_service.reconcile_recurring(session)
+                    except Exception as e:  # noqa: BLE001
+                        await self._step_failed("recurring tasks", e)
                     if jobs_cog is not None:
-                        plan = await jobs_cog.plan(session, stats)
+                        try:
+                            async with session.begin_nested():
+                                plan = await jobs_cog.plan(session, stats)
+                        except Exception as e:  # noqa: BLE001
+                            await self._step_failed("job panels", e)
                 if stats.changed or recurring:
                     logger.info("Task engine: %d opened, %d closed, %d updated, %d recurring",
                                 stats.opened, stats.closed, stats.updated, recurring)
+                for ref, why in stats.errors:
+                    logger.warning("Task engine could not handle %s: %s", ref, why)
+                if stats.errors:
+                    ref, why = stats.errors[0]
+                    await self._step_failed(f"ticket sync ({len(stats.errors)} item(s), first: {ref})", RuntimeError(why))
+                else:
+                    self._step_ok("ticket sync")
+
+            async def panel_check():
                 if not self._panel_checked:
                     await self._ensure_panel()
+
+            async def redraw_job_panels():
                 if jobs_cog is not None and plan is not None:
                     await jobs_cog.apply(plan)  # redraw panels; delete channels of phones that left the workshop
-                await self._delete_closed_phone_tickets()  # old step goes first, so order reads naturally
-                await self.flush_posts()
-                await self._notify_overdue()
-                await self._archive_old()
-            except Exception:  # never let one bad tick kill the loop
-                logger.exception("Task engine tick failed")
+
+            await self._step("deciding tickets", decide)
+            await self._step("task panel", panel_check)
+            await self._step("job panels", redraw_job_panels)
+            await self._step("removing finished tickets", self._delete_closed_phone_tickets)  # old step goes first, so order reads naturally
+            await self._step("posting tickets", self.flush_posts)
+            await self._step("overdue notices", self._notify_overdue)
+            await self._step("archiving", self._archive_old)
+
+    # ------------------------------------------------------------ keeping problems visible
+    async def _step(self, name: str, fn) -> None:
+        try:
+            await fn()
+        except Exception as e:  # noqa: BLE001 - one broken stage must never stop the others
+            await self._step_failed(name, e)
+        else:
+            self._step_ok(name)
+
+    def _step_ok(self, name: str) -> None:
+        self._step_failures.pop(name, None)
+
+    async def _step_failed(self, name: str, exc: BaseException) -> None:
+        """Log it every time; tell Discord only once it has failed 3 ticks running (a blip isn't news), and not
+        more than once an hour for the same problem."""
+        logger.error("Task engine step '%s' failed: %s: %s", name, type(exc).__name__, exc, exc_info=exc)
+        self._step_failures[name] = self._step_failures.get(name, 0) + 1
+        if self._step_failures[name] >= 3:
+            await self._alert(f"step:{name}:{type(exc).__name__}",
+                              f"⚠️ **Ticket engine problem:** *{name}* keeps failing: `{type(exc).__name__}: {str(exc)[:300]}`. "
+                              "Other ticket steps still run. Details are in the bot log.")
+
+    async def _alert(self, key: str, text: str, every: float = 3600.0) -> None:
+        now = time.monotonic()
+        if now - self._alerted.get(key, -every) < every:
+            return
+        self._alerted[key] = now
+        notify = getattr(self.bot, "_notify_channels", None)
+        if notify is None:
+            return
+        try:
+            await notify(text)
+        except Exception:  # noqa: BLE001 - an alert that can't be sent must not itself cause a failure
+            logger.exception("Could not send the ticket-engine alert")
 
     @engine_loop.before_loop
     async def _before_engine(self) -> None:
@@ -532,14 +618,26 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
                 return None
         return channel
 
+    POST_RETRY_AFTER = 600.0   # a ticket Discord keeps refusing is retried this often (seconds), not every tick
+    POST_GIVE_UP_AFTER = 3     # consecutive refusals before it is backed off and reported
+
+    def _backed_off_ids(self) -> list[int]:
+        now = time.monotonic()
+        return [tid for tid, (n, when) in self._post_failures.items()
+                if n >= self.POST_GIVE_UP_AFTER and now - when < self.POST_RETRY_AFTER]
+
     async def flush_posts(self) -> None:
-        """Post new tickets and redraw changed ones. Safe to call from anywhere."""
+        """Post new tickets and redraw changed ones. Safe to call from anywhere.
+
+        One ticket Discord won't accept must not hold up the others: it is skipped, retried a few times, then
+        backed off (and reported) while everything queued behind it carries on. A rate limit (429) is different:
+        that applies to every ticket, so the run stops there and the rest go out next tick."""
         async with self._post_lock:
             channel = await self._tasks_channel()
             if channel is None:
                 return  # channel not set up yet; tickets stay queued
             async with session_scope() as session:
-                pending = await tasks_service.tasks_needing_post(session)
+                pending = await tasks_service.tasks_needing_post(session, exclude_ids=self._backed_off_ids())
                 labels = await tasks_service.phone_labels(session, {t.phone_id for t in pending if t.phone_id})
                 jobs = {j.phone_id: j for j in await jobs_service.all_jobs(session)}
                 for task in pending:
@@ -548,9 +646,9 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
                         task.posted_version = task.version
                         continue
                     job = jobs.get(task.phone_id) if task.phone_id else None
-                    embed = build_task_embed(task, labels.get(task.phone_id), job)
-                    view = view_for(task, job)
                     try:
+                        embed = build_task_embed(task, labels.get(task.phone_id), job)
+                        view = view_for(task, job)
                         if task.discord_message_id is None:
                             msg = await channel.send(embed=embed, view=view)
                             task.discord_message_id = msg.id
@@ -559,12 +657,31 @@ class TasksCog(commands.GroupCog, group_name="tasks"):
                             target = self.bot.get_partial_messageable(task.discord_channel_id or channel.id)
                             await target.get_partial_message(task.discord_message_id).edit(embed=embed, view=view)
                         task.posted_version = task.version
+                        self._post_failures.pop(task.id, None)
                     except discord.NotFound:
                         task.discord_message_id = None  # message was deleted: repost next tick
                     except discord.HTTPException as e:
-                        logger.warning("Could not post %s: %s", task.internal_id, e)
-                        break  # likely rate-limited; commit what we did and retry next tick
+                        if getattr(e, "status", None) == 429:
+                            logger.warning("Discord rate limit while posting tickets; the rest go out next tick")
+                            break
+                        await self._post_failed(task, e, labels.get(task.phone_id))
+                        continue
+                    except Exception as e:  # noqa: BLE001 - e.g. a ticket the embed builder can't handle
+                        await self._post_failed(task, e, labels.get(task.phone_id))
+                        continue
                     await asyncio.sleep(0.5)
+
+    async def _post_failed(self, task: Task, exc: BaseException, phone_label: Optional[tuple[str, str]] = None) -> None:
+        count = self._post_failures.get(task.id, (0, 0.0))[0] + 1
+        self._post_failures[task.id] = (count, time.monotonic())
+        logger.warning("Could not post %s (attempt %d): %s: %s", task.internal_id, count, type(exc).__name__, exc)
+        if count == self.POST_GIVE_UP_AFTER:
+            await self._alert(f"post:{type(exc).__name__}:{str(exc)[:80]}",
+                              f"⚠️ **A ticket can't be posted to the tasks channel:** {task.internal_id}"
+                              f"{' for ' + phone_label[0] + ' ' + phone_label[1] if phone_label else ''} "
+                              f"(`{type(exc).__name__}: {str(exc)[:200]}`). The bot will retry it every few minutes "
+                              "and carries on with the others. If every ticket fails the same way, check the bot's "
+                              "permissions in the tasks channel.")
 
     async def _notify_overdue(self) -> None:
         channel = await self._tasks_channel()

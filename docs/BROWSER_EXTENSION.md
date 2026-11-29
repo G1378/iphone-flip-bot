@@ -26,8 +26,13 @@ Chrome on your PC  ──►  http://<pi>:8787  ──►  the bot's services  �
   bought from a buy-page card. You can still log it again deliberately.
 - **Buy-page cards are closed.** If the listing is a pending deal card, pressing Bought closes the card (one phone,
   not two) and the Discord card updates.
+- **A ticket is opened, exactly like `/buy`.** A phone from the extension gets the same automatic ticket as one
+  bought in Discord ("Run the tests", then swap parts, prep, list, ship ...). The bot runs its ticket engine the
+  moment you press **Log purchase**, so the ticket is in `#tasks` straight away instead of up to 20 seconds later.
 - **Discord confirmation.** Each import posts a ✅ message in `#inventory` (phones), `#donors-parts` (donors) or
-  `#repairs` (part orders), falling back to `#notifications`.
+  `#repairs` (part orders), falling back to `#notifications`. For a phone it names the ticket
+  (`🎫 TK-000012 … in #tasks`). Donors and part orders don't get their own ticket, but the engine still runs
+  because a new order or received stock can change what other phones are waiting for.
 - **Source kept.** The listing URL, a copy of what the listing said (they vanish once sold) and the price are stored
   against the item. The listing URL is also in the item's notes.
 
@@ -68,7 +73,7 @@ allow your LAN to reach the port: `sudo ufw allow from 192.168.0.0/16 to any por
 
 1. Copy the `extension` folder to the PC (from a `git pull`, or unzip `flipbot-extension.zip`).
 2. Chrome → `chrome://extensions` → switch on **Developer mode** → **Load unpacked** → choose the `extension` folder.
-3. The options page opens. Enter ` ` and the key, then **Save and test**. Chrome asks to
+3. The options page opens. Enter `http://192.168.1.50:8787` and the key, then **Save and test**. Chrome asks to
    allow the extension to talk to that address: choose **Allow**. You should see "Connected".
 4. Pin the extension (puzzle-piece menu) so the toolbar icon is handy.
 
@@ -146,6 +151,23 @@ most fragile because its class names are scrambled; the extension reads its pric
 
 **To add a site permanently**, copy `gumtree.js`, add its domain to `content_scripts.matches` in `manifest.json`,
 and add the file to the list in `manifest.json` and `background.js`.
+
+## If tickets stop appearing
+
+Tickets are created by one background loop (every 20 seconds, and straight after a Done press or an extension
+purchase). It used to give up on everything when any single part of it hit a problem, with only a line in the
+log to show for it. Now each stage is separate, so a problem is contained and reported:
+
+- One phone the engine can't work out is skipped (logged with its `IP-…` id); every other phone still gets its ticket.
+- A ticket Discord refuses doesn't block the ones behind it. It is retried, backed off for 10 minutes after 3
+  failures, and reported in `#notifications` once.
+- A failing job-panel redraw no longer stops tickets being posted.
+- A step that keeps failing posts one `⚠️ Ticket engine problem` message to `#notifications` (at most once an hour
+  per problem), naming the step and the error.
+
+To see what's happening: `docker compose logs bot --since 1h | grep -E "Task engine|Could not post|Ticket sync"`.
+Common real causes: the bot lost permission to post in `#tasks` ("Missing Permissions"), or `#tasks` was deleted
+and not recreated (run `/setup-channels`).
 
 ## Limits
 
