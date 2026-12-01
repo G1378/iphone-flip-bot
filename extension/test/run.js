@@ -27,6 +27,7 @@ async function until(fn, what, ms = 4000) {
 // ---------------------------------------------------------------- a fake Pi (same contract as the real API)
 function startFakePi(key) {
   const store = new Map();             // url -> {internal_id}
+  const priced = new Map([[1, 300]]);  // model id -> sell value the fake "has price data" for (iPhone 13 Pro); a refresh adds more
   let n = 0;
   const calls = [];
   const send = (res, status, obj) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
@@ -38,18 +39,63 @@ function startFakePi(key) {
       const body = raw ? JSON.parse(raw) : {};
       calls.push({ path: req.url, body });
       if (req.url === "/ext/v1/ping") return send(res, 200, { ok: true });
-      if (req.url === "/ext/v1/catalog") return send(res, 200, { ok: true, part_types: ["Battery", "Screen"], models: [
+      if (req.url === "/ext/v1/catalog") return send(res, 200, { ok: true, part_types: ["Battery", "Screen"],
+        fault_parts: ["Screen", "Back Glass", "Battery", "Charging Port / Flex", "Rear Camera", "Front Camera", "Speaker", "Housing", "Home Button"],
+        battery_below: 80, sell_channels: [{ id: "ebay", label: "eBay" }, { id: "vinted", label: "Vinted" }, { id: "facebook", label: "Facebook" }, { id: "other", label: "Other" }],
+        models: [
         { id: 1, name: "iPhone 13 Pro", series: "13", storages: ["128GB", "256GB"], colours: ["Sierra Blue", "Graphite"] },
         { id: 2, name: "iPhone 12", series: "12", storages: ["64GB", "128GB"], colours: ["Blue"] }] });
       if (req.url === "/ext/v1/analyse") {
         const t = body.title || "";
         const sug = { kind: /battery/i.test(t) ? "PART" : "PHONE", acquisition: /cracked/i.test(t) ? "REPAIR" : "RESALE",
-          phone_model_id: /13 pro/i.test(t) ? 1 : null, model: /13 pro/i.test(t) ? "iPhone 13 Pro" : null,
+          phone_model_id: /13 pro/i.test(t) ? 1 : /iphone 12/i.test(t) ? 2 : null, model: /13 pro/i.test(t) ? "iPhone 13 Pro" : /iphone 12/i.test(t) ? "iPhone 12" : null,
           storage: /256/.test(t) ? "256GB" : null, colour: /sierra blue/i.test(t) ? "Sierra Blue" : null,
           part_type: /battery/i.test(t) ? "Battery" : null, flags: /cracked/i.test(t) ? ["Listing mentions a fault: set to Repair"] : [] };
         const dup = store.get(body.url);
-        return send(res, 200, { ok: true, site_label: /ebay/.test(body.url) ? "eBay" : /vinted/.test(body.url) ? "Vinted" : "example.com",
+        const text = (body.title || "") + " " + (body.description || "");
+        const bh = (text.match(/battery health[^0-9]{0,12}(\d{1,3})\s?%/i) || [])[1];
+        const parts = [];
+        if (/back glass/i.test(text)) parts.push("Back Glass");
+        if (/screen/i.test(text)) parts.push("Screen");
+        if (bh && Number(bh) < 80) parts.push("Battery");
+        const hints = { parts, board_reason: /water/i.test(text) ? "water damage" : null, battery_health: bh ? Number(bh) : null };
+        return send(res, 200, { ok: true, fault_hints: hints, site_label: /ebay/.test(body.url) ? "eBay" : /vinted/.test(body.url) ? "Vinted" : "example.com",
           duplicate: dup ? { internal_id: dup.id, source: "extension" } : null, suggestion: sug });
+      }
+      if (req.url === "/ext/v1/price/refresh") {
+        if (body.phone_model_id === 99) return send(res, 422, { ok: false, code: "ebay_not_configured", error: "eBay price lookups aren't set up." });
+        priced.set(body.phone_model_id, 305);
+        return send(res, 200, { ok: true, amount: "305.00", source: "SOLD" });
+      }
+      if (req.url === "/ext/v1/estimate") {
+        // Same formula and contract as app/services/listing_estimate.py (default settings).
+        const DEF = { Screen: 55, "Back Glass": 30, Battery: 20, "Charging Port / Flex": 20, "Rear Camera": 35, "Front Camera": 20, Speaker: 15, Housing: 35, "Home Button": 20 };
+        const r2 = (x) => (Math.round(x * 100) / 100).toFixed(2);
+        const parts = [...(body.faults || [])];
+        let added = false;
+        if (body.battery_health && !body.battery_na && body.battery_health < 80 && !parts.includes("Battery")) { parts.push("Battery"); added = true; }
+        const known = priced.has(body.phone_model_id);
+        const sell = body.sell_value > 0 ? body.sell_value : known ? priced.get(body.phone_model_id) : null;
+        const src = body.sell_value > 0 ? "MANUAL" : known ? "SOLD" : "NONE";
+        const partsTotal = parts.reduce((a, x) => a + DEF[x], 0);
+        const repair = body.repair_cost != null ? body.repair_cost : partsTotal * 1.1;
+        const fees = body.sell_channel === "ebay" && sell ? sell * 0.128 + 0.3 : 0;
+        const costs = fees + 2.98 + 1;
+        const paid = body.price + body.postage;
+        const profit = sell == null ? null : sell - costs - paid - repair;
+        const roiExact = profit == null || paid + repair <= 0 ? null : (profit / (paid + repair)) * 100;
+        const base = sell == null ? null : sell - costs;
+        const payTotal = base == null ? null : Math.max(0, Math.min(base - repair - 20, base / 1.15 - repair));
+        const verdict = body.board_fault ? "gamble" : profit == null ? "unknown" : profit <= 0 ? "loss" : profit >= 20 && roiExact >= 15 ? "good" : "thin";
+        return send(res, 200, { ok: true,
+          sell_value: { amount: sell == null ? null : r2(sell), source: src, label: src === "SOLD" ? "sold prices (12 sales, 14 Nov)" : src === "MANUAL" ? "your figure" : "no price data", needs_price: src === "NONE" },
+          selling_costs: sell == null ? null : { channel: body.sell_channel, fees: r2(fees), postage: "2.98", packaging: "1.00", total: r2(costs) },
+          cost: { item: r2(body.price), postage: r2(body.postage), total_paid: r2(paid) },
+          repair: { total: r2(repair), lines: parts.map((x) => ({ part: x, cost: r2(DEF[x]), why: "default" })), contingency: r2(partsTotal * 0.1), labour: "0.00",
+                    basis: body.repair_cost != null ? "entered by you" : parts.map((x) => x.toLowerCase() + " £" + DEF[x] + " (default)").join(" + "), overridden: body.repair_cost != null, parts, battery_added: added },
+          profit: profit == null ? null : r2(profit), roi_pct: roiExact == null ? null : roiExact.toFixed(1),
+          pay_up_to: payTotal == null ? null : { total: r2(payTotal), item: r2(Math.max(0, payTotal - body.postage)) },
+          thresholds: { min_profit: "20.00", min_roi: "15" }, verdict, notes: added ? ["Battery health " + body.battery_health + "% is under 80%: a new battery is added to the repair."] : [] });
       }
       if (req.url === "/ext/v1/import") {
         if (store.has(body.url) && !body.force) return send(res, 409, { ok: false, code: "duplicate", error: "already", existing: { internal_id: store.get(body.url).id, source: "extension" } });
@@ -59,7 +105,7 @@ function startFakePi(key) {
         store.set(body.url, { id });
         const total = body.kind === "PART" ? body.price * body.quantity + body.postage : body.price + body.postage;
         return send(res, 201, { ok: true, kind: body.kind, internal_id: id, label: "label", site: "Vinted", total_paid: total.toFixed(2),
-          part_ids: [], received: !!body.received, closed_deal_id: null, photos_queued: (body.photos || []).length });
+          part_ids: [], received: !!body.received, closed_deal_id: null, photos_queued: (body.photos || []).length, profit: "52.63", verdict: "good" });
       }
       send(res, 404, { ok: false });
     });
@@ -78,8 +124,9 @@ function loadBackground(settings) {
   };
   vm.runInNewContext(read("background.js"), { chrome, fetch, AbortController, setTimeout, clearTimeout, URL, console });
   const sent = [];
+  const pageStore = {};                                   // what the content script keeps via chrome.storage.local
   const send = (msg) => new Promise((resolve) => { sent.push(msg); if (!listeners[0](msg, {}, resolve)) resolve(undefined); });
-  return { chrome, send, sent };
+  return { chrome, send, sent, pageStore };
 }
 
 // ---------------------------------------------------------------- a page with the real content scripts loaded
@@ -87,7 +134,8 @@ function loadPage(html, url, bg) {
   const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
   const w = dom.window;
   const openers = [];
-  w.chrome = { runtime: { id: "test", sendMessage: (m) => bg.send(m), onMessage: { addListener: (f) => openers.push(f) } } };
+  w.chrome = { runtime: { id: "test", sendMessage: (m) => bg.send(m), onMessage: { addListener: (f) => openers.push(f) } },
+               storage: { local: { get: async (d) => ({ ...d, ...bg.pageStore }), set: async (o) => { Object.assign(bg.pageStore, o); } } } };
   for (const f of CONTENT) w.eval(read(f));
   const panelRoot = () => { const h = w.document.querySelector("[data-flipbot-panel]"); return h && h.shadowRoot; };
   const page = {
@@ -105,11 +153,11 @@ function loadPage(html, url, bg) {
 }
 
 const VINTED_URL = (id) => `https://www.vinted.co.uk/items/${id}-iphone-13-pro?referrer=x`;
-const vintedHtml = (title = "iPhone 13 Pro 256GB Sierra Blue") => `<html><head>
+const vintedHtml = (title = "iPhone 13 Pro 256GB Sierra Blue", desc = "Battery health 88%. Cracked back glass.") => `<html><head>
   <meta property="og:title" content="${title} | Vinted"><meta property="og:image" content="https://images1.vinted.net/t/1/a.jpeg"></head><body><main>
   <h1 data-testid="item-title">${title}</h1>
   <div id="pricebox"><p data-testid="item-price">£250.00</p></div>
-  <div data-testid="item-description">Battery health 88%. Cracked back glass.</div>
+  <div data-testid="item-description">${desc}</div>
   <a href="/member/123-sam"><span>samsells</span></a>
   <div>Postage £3.49 Buyer Protection fee £1.20</div>
   <div data-testid="item-photos"><img src="https://images1.vinted.net/t/1/a.jpeg"><img src="https://images1.vinted.net/t/1/b.jpeg"></div>
@@ -314,11 +362,182 @@ async function test(name, fn) {
     }
   });
 
-  await test("the service worker only relays the four known API paths", async () => {
+
+  // ---------------------------------------------------------------- faults, battery and the profit estimate
+  const NOFAULT = "Works perfectly. No marks.";
+  const settled = (p) => until(() => p.q(".profit") && !p.q(".profit").classList.contains("pending") && p.q(".result b").textContent, "the estimate to settle");
+  const profitOf = (p) => Number(p.q(".result b").textContent.replace("−", "-").replace("+", "").replace("£", ""));
+  const chip = (p, name) => Array.from(p.panelRoot().querySelectorAll(".cbtn")).find((b) => b.textContent === name);
+  const money = (p, i) => p.panelRoot().querySelectorAll(".prow input")[i];            // 0 = sell value, 1 = repair
+  const typeInto = (p, el, v) => { el.value = v; el.dispatchEvent(new p.w.Event("input", { bubbles: true })); };
+  const estimates = (bg) => bg.sent.filter((m) => m.path === "/ext/v1/estimate");
+  const settledAny = (p) => until(() => p.q(".profit") && !p.q(".profit").classList.contains("pending") && !/Working it out/.test(p.q(".result").textContent), "the estimate to settle (a profit figure isn't required)");
+  const open = async (title, desc, bg = newBg(), url = VINTED_URL(uid()), expectProfit = true) => {
+    const p = loadPage(vintedHtml(title, desc), url, bg);
+    p.open(); await p.ready();
+    await (expectProfit ? settled(p) : settledAny(p));
+    return p;
+  };
+
+  await test("faults and battery health are read from the listing; under 80% forces a battery and switches to Repair", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", "Cracked screen. Battery health 74%.");
+    assert.ok(chip(p, "Screen").classList.contains("on"), "cracked screen ticked");
+    assert.ok(chip(p, "Battery").classList.contains("on") && chip(p, "Battery").classList.contains("locked"), "74% < 80%: battery needed, can't be unticked");
+    assert.ok(!chip(p, "Back Glass").classList.contains("on"));
+    assert.strictEqual(p.input("Battery health").value, "74");
+    assert.ok(p.text().includes("Under 80%: a new battery is added"));
+    assert.ok(p.button("Repair").classList.contains("on"), "faults mean it's bought as a repair");
+    chip(p, "Battery").click();
+    assert.ok(chip(p, "Battery").classList.contains("on"), "a bad battery can't be waved away");
+    assert.ok(Number(money(p, 1).value) > 0, "the repair cost is filled in");
+  });
+
+  await test("ticking a fault lowers the profit by exactly the repair cost shown", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT);
+    const before = profitOf(p);
+    assert.strictEqual(money(p, 1).value, "", "no faults, no repair cost");
+    chip(p, "Screen").click();
+    await until(() => Number(money(p, 1).value) > 0, "repair cost to appear");
+    await settled(p);
+    const after = profitOf(p), repair = Number(money(p, 1).value);
+    assert.ok(after < before);
+    assert.ok(Math.abs(before - after - repair) < 0.011, `profit fell by ${before - after}, repair is ${repair}`);
+    assert.ok(p.text().toLowerCase().includes("screen"), "the workings name the part");
+  });
+
+  await test("battery 80% and above is fine, 79% is not, and 'no reading' is flagged instead of assumed bad", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT);
+    typeInto(p, p.input("Battery health"), "80"); await settled(p);
+    assert.ok(!chip(p, "Battery").classList.contains("on") && money(p, 1).value === "");
+    assert.ok(p.text().includes("80% or more: fine"));
+    typeInto(p, p.input("Battery health"), "79");
+    await until(() => Number(money(p, 1).value) > 0, "battery cost at 79%");
+    assert.ok(chip(p, "Battery").classList.contains("on"));
+    p.q(".battery input[type=checkbox]").click();
+    await until(() => money(p, 1).value === "", "battery cost removed when there's no reading");
+    assert.ok(!chip(p, "Battery").classList.contains("on") && p.text().includes("No reading"));
+  });
+
+  await test("Bought-as follows the faults until you choose it yourself", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT);
+    assert.ok(p.button("Resale").classList.contains("on"));
+    chip(p, "Screen").click();
+    assert.ok(p.button("Repair").classList.contains("on"), "a fault switches it to Repair");
+    chip(p, "Screen").click();
+    assert.ok(p.button("Resale").classList.contains("on"), "no faults: back to Resale");
+    p.button("Resale").click();                                   // you decide
+    chip(p, "Screen").click();
+    assert.ok(p.button("Resale").classList.contains("on"), "your choice is not overridden");
+  });
+
+  await test("your own sell value and repair cost win over the bot's, and are what's sent", async () => {
+    const bg = newBg();
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT, bg);
+    const base = profitOf(p);
+    typeInto(p, money(p, 0), "400");
+    await until(() => profitOf(p) > base + 50, "profit to rise with a higher sell value");
+    assert.ok(p.text().includes("your figure"));
+    typeInto(p, money(p, 1), "30");
+    await settled(p);
+    p.button("Log purchase").click();
+    await until(() => /IP-\d{6}/.test(p.text()), "success");
+    const b = bg.sent.filter((m) => m.path === "/ext/v1/import").at(-1).body;
+    assert.strictEqual(b.sell_value, 400); assert.strictEqual(b.repair_cost, 30);
+
+    const q = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT, bg);
+    typeInto(q, money(q, 0), "400"); typeInto(q, money(q, 0), "");          // typed then cleared = use the bot's data again
+    await settled(q);
+    q.button("Log purchase").click();
+    await until(() => /IP-\d{6}/.test(q.text()), "second success");
+    const b2 = bg.sent.filter((m) => m.path === "/ext/v1/import").at(-1).body;
+    assert.ok(!("sell_value" in b2) && !("repair_cost" in b2));
+  });
+
+  await test("only eBay charges you a fee, and your 'Sell on' choice is remembered", async () => {
+    const bg = newBg();
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT, bg);
+    assert.ok(p.button("eBay").classList.contains("on") && /fees £[1-9]/.test(p.text()));
+    const ebayProfit = profitOf(p);
+    p.button("Vinted").click();
+    await until(() => /fees £0\.00/.test(p.text()), "no fee on Vinted");
+    await settled(p);
+    assert.ok(profitOf(p) > ebayProfit);
+    assert.strictEqual(bg.pageStore.sellChannel, "vinted");
+    const again = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT, bg);
+    assert.ok(again.button("Vinted").classList.contains("on"), "remembered next time");
+  });
+
+  await test("the profit box shows the verdict, the workings and what you could pay", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT);
+    assert.ok(/^(result )(good|thin|loss)$/.test(p.q(".result").className.trim().replace("result ", "result ")) || /good|thin|loss/.test(p.q(".result").className));
+    assert.ok(/ROI -?\d/.test(p.q(".result").textContent));
+    assert.ok(/Pay up to £\d/.test(p.text()), "pay-up-to is shown");
+    assert.ok(/fees £.*postage £.*packaging £/.test(p.text()), "selling costs are itemised");
+    typeInto(p, p.input("Item price"), "5");                             // far too cheap to be true: still a number, never a crash
+    await settled(p);
+    assert.ok(profitOf(p) > 100);
+  });
+
+  await test("a water / board / Face ID fault is a gamble, not a priced repair", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", "Water damaged, sold as seen.");
+    assert.ok(p.panelRoot().querySelector(".cbtn.gamble").classList.contains("on"));
+    assert.ok(p.q(".result").className.includes("gamble") && p.q(".result").textContent.includes("Gamble"));
+    assert.ok(p.banners().some((t) => /can't be priced/.test(t)));
+  });
+
+  await test("the payload carries the faults, battery reading and channel for the bot to keep", async () => {
+    const bg = newBg();
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", "Cracked screen. Battery health 74%.", bg);
+    p.button("Log purchase").click();
+    await until(() => /Estimated profit/.test(p.text()), "success with the estimated profit shown");
+    const b = bg.sent.filter((m) => m.path === "/ext/v1/import").at(-1).body;
+    assert.ok(b.faults.includes("Screen"));
+    same([b.battery_health, b.battery_na, b.board_fault, b.sell_channel, b.acquisition], [74, false, false, "ebay", "REPAIR"]);
+  });
+
+  await test("Part and Donor tabs have no profit box", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT);
+    assert.ok(p.q(".profit"));
+    p.button("Part").click(); assert.strictEqual(p.q(".profit"), null);
+    p.button("Donor").click(); assert.strictEqual(p.q(".profit"), null);
+    p.button("Phone").click(); await until(() => p.q(".profit"), "profit box back on the Phone tab");
+  });
+
+  await test("typing quickly asks the bot once, not on every keystroke", async () => {
+    const bg = newBg();
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT, bg);
+    const before = estimates(bg).length;
+    for (const v of ["2", "22", "220", "2200", "220"]) typeInto(p, p.input("Item price"), v);
+    await sleep(700); await settled(p);
+    assert.strictEqual(estimates(bg).length - before, 1);
+  });
+
+  await test("with no sell value at all it shows no profit instead of inventing one", async () => {
+    const p = await open("iPhone 12 64GB Blue", NOFAULT, newBg(), VINTED_URL(uid()), false);
+    assert.ok(p.q(".result").className.includes("unknown") && p.q(".result").textContent.includes("No sell value yet"));
+    assert.strictEqual(p.q(".result b").textContent, "");
+  });
+
+  await test("no price data: it says so and can fetch one (which also puts the model on the watchlist)", async () => {
+    const bg = newBg();
+    const p = await open("iPhone 12 64GB Blue", NOFAULT, bg, VINTED_URL(uid()), false);
+    assert.ok(p.text().includes("No price data for this model and storage"));
+    const btn = p.button("Add to watchlist & fetch price");
+    assert.ok(btn && p.text().includes("The buy page will also watch this model"));
+    btn.click();
+    await until(() => money(p, 0).value === "305.00", "the fetched price to appear as the sell value");
+    await settled(p);
+    assert.ok(!p.button("Add to watchlist & fetch price"), "the button goes once there is real data");
+    assert.ok(bg.sent.some((m) => m.path === "/ext/v1/price/refresh"));
+    assert.ok(p.text().includes("sold prices"));
+  });
+
+  await test("the service worker only relays the six known API paths", async () => {
     const bg = newBg();
     const res = await bg.send({ type: "flipbot:api", method: "GET", path: "/admin/secret" });
     assert.strictEqual(res.code, "bad_path");
     assert.strictEqual((await bg.send({ type: "flipbot:api", method: "GET", path: "/ext/v1/ping" })).ok, true);
+    assert.strictEqual((await bg.send({ type: "flipbot:api", method: "POST", path: "/ext/v1/estimate", body: { phone_model_id: 1, price: 100, postage: 0 } })).ok, true);
   });
 
   if (pi) pi.server.close();

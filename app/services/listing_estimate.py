@@ -1,0 +1,226 @@
+"""What would I make on this phone? (the browser extension's profit estimate)
+
+It uses the same rules as the buy page, through the same code, so a phone is worth the same on the two screens:
+
+    profit = sell value - selling costs - what you pay (item + postage + fees) - repair cost
+    ROI    = profit / (what you pay + repair cost)
+
+  * Sell value: the latest *working* price for that model and storage in your /pricing data (after your asking-price
+    haircut), else the model's default price, else you type one. See pricing.resale_value.
+  * Selling costs: your eBay fee settings, postage out and packaging. Vinted and Facebook have no seller fee.
+  * Repair cost: each part you tick is priced from what you actually paid for it on that exact model, then your
+    defaults, then built-in placeholders, plus contingency and labour. See repair_estimate.price_parts.
+  * Battery: health under 80% means a battery is needed (BATTERY_SERVICE_BELOW). 80% and above is fine.
+  * Cracked screen / back glass are simply faults that need replacing.
+
+Nothing here writes to the database; `estimate` is a pure read, safe to call on every keystroke.
+"""
+from __future__ import annotations
+
+import datetime as dt
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.config_models import PhoneModelConfig
+from app.services import config_service, pricing, repair_estimate
+
+TWO = Decimal("0.01")
+
+# The faults you can tick. Names match the part types the bot already prices and stocks.
+FAULT_PARTS = ["Screen", "Back Glass", "Battery", "Charging Port / Flex", "Rear Camera", "Front Camera",
+               "Speaker", "Housing", "Home Button"]
+_CANON = {p.lower(): p for p in FAULT_PARTS}
+SELL_CHANNELS = [("ebay", "eBay"), ("vinted", "Vinted"), ("facebook", "Facebook"), ("other", "Other")]
+BOARD_FAULT_LABEL = "Board / water / Face ID fault (can't be priced)"
+BATTERY_BELOW = repair_estimate.BATTERY_SERVICE_BELOW
+
+
+class EstimateError(ValueError):
+    """The request can't be estimated. The message is written for a person."""
+
+
+def canonical_faults(names: list[str]) -> list[str]:
+    """Tick-list names -> the bot's part names, in tick order, no duplicates. Unknown names are refused."""
+    out: list[str] = []
+    for raw in names or []:
+        part = _CANON.get(str(raw).strip().lower())
+        if part is None:
+            raise ValueError(f"Unknown fault '{raw}'. Choose from: {', '.join(FAULT_PARTS)}.")
+        if part not in out:
+            out.append(part)
+    return out
+
+
+def effective_parts(faults: list[str], battery_health: Optional[int], battery_na: bool = False) -> tuple[list[str], bool]:
+    """The parts that need replacing: what you ticked, plus a battery if its health is under 80%.
+    -> (parts, battery_added_by_the_health_rule)."""
+    parts = canonical_faults(faults)
+    added = False
+    if battery_health is not None and not battery_na and 0 < battery_health < BATTERY_BELOW and "Battery" not in parts:
+        parts.append("Battery")
+        added = True
+    return parts, added
+
+
+class EstimateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    phone_model_id: int
+    storage: Optional[str] = Field(default=None, max_length=20)
+    price: Decimal = Field(default=Decimal("0"), ge=0, le=100000)       # item price
+    postage: Decimal = Field(default=Decimal("0"), ge=0, le=10000)      # postage + fees you pay
+    sell_channel: Literal["ebay", "vinted", "facebook", "other"] = "ebay"
+    sell_value: Optional[Decimal] = Field(default=None, ge=0, le=100000)   # your own figure; None = use the bot's data
+    faults: list[str] = Field(default_factory=list, max_length=12)
+    board_fault: bool = False
+    battery_health: Optional[int] = Field(default=None, ge=0, le=100)
+    battery_na: bool = False
+    repair_cost: Optional[Decimal] = Field(default=None, ge=0, le=10000)   # your own figure; None = estimate it
+
+    @field_validator("faults")
+    @classmethod
+    def _known_faults(cls, v: list[str]) -> list[str]:
+        return canonical_faults(v)
+
+
+def fault_hints(text: str) -> dict[str, Any]:
+    """What the listing text says is wrong, read with the buy page's fault scanner. Only prefills the panel."""
+    scan = repair_estimate.scan_faults(text or "")
+    health = scan.battery_health if scan.battery_health and 0 < scan.battery_health <= 100 else None
+    return {"parts": [p for p in scan.parts if p in FAULT_PARTS], "board_reason": scan.board_reason, "battery_health": health}
+
+
+def _money(x: Optional[Decimal]) -> Optional[str]:
+    return None if x is None else str(Decimal(x).quantize(TWO, rounding=ROUND_HALF_UP))
+
+
+money = _money      # public name: the API formats every amount the same way ("305.00")
+
+
+def _floor(x: Decimal) -> Decimal:
+    return max(Decimal("0"), x).quantize(TWO, rounding=ROUND_DOWN)
+
+
+def _source_label(rv: pricing.ResaleValue) -> str:
+    if rv.source == "SOLD":
+        when = f", {rv.observed_at:%d %b}" if rv.observed_at else ""
+        n = f"{rv.sample_count} sales" if rv.sample_count else "sold prices"
+        return f"sold prices ({n}{when})"
+    if rv.source == "ASKING":
+        cut = f", {rv.haircut_pct.normalize():f}% off" if rv.haircut_pct else ""
+        return f"asking prices{cut}"
+    if rv.source == "MODEL_DEFAULT":
+        return "the model's default price (may be out of date)"
+    if rv.source == "MANUAL":
+        return "your figure"
+    return "no price data"
+
+
+async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any]:
+    """The full workings, JSON-ready (money as strings). See the module docstring for the formula."""
+    model = await session.get(PhoneModelConfig, req.phone_model_id)
+    if model is None:
+        raise EstimateError("That phone model isn't in the catalog any more. Reload the panel.")
+    get = config_service.get_setting_decimal
+    min_profit = await get(session, "min_profit_gbp", Decimal("20.00"))
+    min_roi = await get(session, "min_roi_pct", Decimal("15"))
+    suspicious_pct = await get(session, "deal_suspicious_pct", Decimal("50"))
+    flat = await get(session, "default_repair_cost_assumption", Decimal("60.00"))
+    notes: list[str] = []
+
+    # ---- sell value
+    storage = config_service.normalise_storage(req.storage) if req.storage else None
+    if req.sell_value is not None and req.sell_value > 0:
+        resale = pricing.ResaleValue(amount=req.sell_value, source="MANUAL")
+    else:
+        resale = await pricing.resale_value(session, model.id, storage)
+    if resale.source == "ASKING":
+        notes.append("The sell value is based on asking prices, not sold prices: treat it as optimistic.")
+    elif resale.source == "MODEL_DEFAULT":
+        notes.append("No price data for this model and storage: using the model's default price. Fetch a price or type your own.")
+    elif resale.source == "NONE":
+        notes.append("No sell value yet: fetch a price or type your own to see the profit.")
+
+    # ---- repair
+    parts, battery_added = effective_parts(req.faults, req.battery_health, req.battery_na)
+    repair_total, lines, basis, contingency, labour = Decimal("0"), [], "", Decimal("0"), Decimal("0")
+    if req.repair_cost is not None:
+        repair_total, basis = req.repair_cost.quantize(TWO, rounding=ROUND_HALF_UP), "entered by you"
+    elif parts:
+        est = await repair_estimate.price_parts(session, model, parts, flat)
+        repair_total, basis, contingency, labour = est.cost, est.basis, est.contingency, est.labour
+        lines = [{"part": ln["part"], "cost": _money(ln["cost"]), "why": ln["why"]} for ln in est.lines]
+    if battery_added:
+        notes.append(f"Battery health {req.battery_health}% is under {BATTERY_BELOW}%: a new battery is added to the repair.")
+    if req.battery_na:
+        notes.append("No battery reading (a non-genuine battery shows none): tick Battery if you'll replace it.")
+    elif req.battery_health is None:
+        notes.append(f"Battery health not entered: under {BATTERY_BELOW}% would add a battery to the repair.")
+    if req.board_fault:
+        notes.append("A board, water or Face ID fault can't be priced. Treat this as a gamble: the repair cost above leaves it out.")
+
+    # ---- what you pay, what selling costs, the answer
+    total_paid = (req.price + req.postage).quantize(TWO, rounding=ROUND_HALF_UP)
+    sale = await pricing.sale_cost_breakdown(session, resale.amount, req.sell_channel) if resale.amount else None
+    invested = total_paid + repair_total
+    profit = roi = roi_exact = pay_total = pay_item = None
+    if resale.amount is not None and sale is not None:
+        profit = (resale.amount - sale.total - total_paid - repair_total).quantize(TWO, rounding=ROUND_HALF_UP)
+        roi_exact = profit / invested * Decimal("100") if invested > 0 else None     # judged unrounded: 14.99% is not 15%
+        roi = roi_exact.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if roi_exact is not None else None
+        # The most you can pay all-in and still clear BOTH your minimum profit and your minimum ROI.
+        base = resale.amount - sale.total
+        by_profit = base - repair_total - min_profit
+        by_roi = base / (Decimal("1") + min_roi / Decimal("100")) - repair_total
+        pay_total = _floor(min(by_profit, by_roi))
+        pay_item = _floor(pay_total - req.postage)
+        if not parts and not req.board_fault and req.faults == [] and total_paid > 0 \
+                and total_paid < resale.amount * suspicious_pct / Decimal("100"):
+            notes.append(f"Priced under {suspicious_pct.normalize():f}% of what it sells for: scam, lock or hidden damage until proven otherwise.")
+
+    if req.board_fault:
+        verdict = "gamble"
+    elif profit is None:
+        verdict = "unknown"
+    elif profit <= 0:
+        verdict = "loss"
+    elif profit >= min_profit and roi_exact is not None and roi_exact >= min_roi:
+        verdict = "good"
+    else:
+        verdict = "thin"
+
+    return {
+        "sell_value": {"amount": _money(resale.amount), "source": resale.source, "label": _source_label(resale),
+                       "observed_at": resale.observed_at.isoformat() if resale.observed_at else None,
+                       "needs_price": resale.source in ("NONE", "MODEL_DEFAULT")},
+        "selling_costs": None if sale is None else {
+            "channel": req.sell_channel, "fees": _money(sale.fees), "postage": _money(sale.postage),
+            "packaging": _money(sale.packaging), "total": _money(sale.total)},
+        "cost": {"item": _money(req.price), "postage": _money(req.postage), "total_paid": _money(total_paid)},
+        "repair": {"total": _money(repair_total), "lines": lines, "contingency": _money(contingency), "labour": _money(labour),
+                   "basis": basis, "overridden": req.repair_cost is not None, "parts": parts, "battery_added": battery_added},
+        "profit": _money(profit), "roi_pct": None if roi is None else str(roi),
+        "pay_up_to": None if pay_total is None else {"total": _money(pay_total), "item": _money(pay_item)},
+        "thresholds": {"min_profit": _money(min_profit), "min_roi": str(min_roi.normalize())},
+        "verdict": verdict,
+        "notes": notes,
+    }
+
+
+def signed_money(amount: str) -> str:
+    """"52.63" -> "+£52.63", "-71.62" -> "-£71.62" (a minus sign before the pound sign, not after it)."""
+    value = Decimal(amount)
+    return f"{'-' if value < 0 else '+'}£{abs(value).quantize(TWO)}"
+
+
+def summary_line(est: dict[str, Any]) -> str:
+    """One line for the phone's notes: the estimate you bought it on."""
+    sv, rp = est["sell_value"], est["repair"]
+    if est["profit"] is None:
+        return "Estimate at purchase: no sell value known."
+    roi = f", ROI {est['roi_pct']}%" if est.get("roi_pct") is not None else ""
+    return (f"Estimate at purchase: sells for £{sv['amount']}, based on {sv['label']}; repair £{rp['total']}; "
+            f"profit {signed_money(est['profit'])}{roi}.")

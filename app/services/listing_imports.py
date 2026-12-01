@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import logging
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,13 +36,14 @@ from app.models.import_models import ListingImport
 from app.models.inventory_models import Phone
 from app.models.pricing_models import DealAlert
 from app.models.task_models import OPEN_TASK_STATUSES, Task
-from app.services import config_service, deal_queue
+from app.services import config_service, deal_queue, listing_estimate
 from app.services import donors as donors_service
 from app.services import orders as orders_service
 from app.services import phones as phones_service
 from app.services.events import log_event
 
 MAX_KEY_LEN = 320
+logger = logging.getLogger(__name__)
 
 
 class ListingImportError(ValueError):
@@ -340,6 +342,19 @@ class ImportRequest(BaseModel):
     photos: list[str] = Field(default_factory=list, max_length=30)
     force: bool = False                             # import even though the listing is already logged
     adapter: Optional[str] = Field(default=None, max_length=40)
+    # --- profit estimate (phones only) ---
+    sell_channel: Literal["ebay", "vinted", "facebook", "other"] = "ebay"
+    sell_value: Optional[Decimal] = Field(default=None, ge=0, le=100000)      # your own figure, if you overrode the bot's
+    repair_cost: Optional[Decimal] = Field(default=None, ge=0, le=10000)      # your own figure, if you overrode the estimate
+    faults: list[str] = Field(default_factory=list, max_length=12)           # parts that need replacing (Screen, Battery ...)
+    board_fault: bool = False                                                # water / no power / Face ID / board: can't be priced
+    battery_health: Optional[int] = Field(default=None, ge=0, le=100)
+    battery_na: bool = False
+
+    @field_validator("faults")
+    @classmethod
+    def _known_faults(cls, v: list[str]) -> list[str]:
+        return listing_estimate.canonical_faults(v)
 
 
 @dataclass
@@ -362,12 +377,16 @@ class ImportResult:
     # The phone's ticket, filled in by the bot once the ticket engine has run (see app/bot/import_cards.py):
     # {"id": "TK-000012", "title": "...", "channel_id": 123 or None}. None for items that don't get a ticket.
     ticket: Optional[dict[str, Any]] = None
+    estimate: Optional[dict[str, Any]] = None        # the profit estimate the phone was bought on (phones only)
+    faults_logged: list[str] = field(default_factory=list)   # faults recorded on the phone from the panel's tick-list
 
     def as_dict(self) -> dict[str, Any]:
         return {"import_id": self.import_id, "kind": self.kind, "internal_id": self.internal_id, "label": self.label,
                 "site": self.site_label, "total_paid": str(self.total_paid), "acquisition": self.acquisition,
                 "part_ids": self.part_ids, "received": self.received, "closed_deal_id": self.closed_deal_id,
-                "photos_queued": len(self.photo_urls), "ticket": self.ticket["id"] if self.ticket else None}
+                "photos_queued": len(self.photo_urls), "ticket": self.ticket["id"] if self.ticket else None,
+                "profit": self.estimate["profit"] if self.estimate else None,
+                "verdict": self.estimate["verdict"] if self.estimate else None}
 
 
 # ---------------------------------------------------------------------------------- duplicates
@@ -425,7 +444,8 @@ async def analyse(session: AsyncSession, url: str, title: str, description: str 
     site, key = normalise_listing_url(url)
     return {"site": site, "site_label": site_label(site), "key": key,
             "duplicate": await find_duplicate(session, key),
-            "suggestion": (await suggest(session, title, description)).as_dict()}
+            "suggestion": (await suggest(session, title, description)).as_dict(),
+            "fault_hints": listing_estimate.fault_hints(f"{title}\n{description}")}
 
 
 async def build_catalog(session: AsyncSession) -> dict[str, Any]:
@@ -436,6 +456,9 @@ async def build_catalog(session: AsyncSession) -> dict[str, Any]:
         "models": [{"id": m.id, "name": m.display_name().replace("Apple ", "", 1), "series": m.series,
                     "storages": list(m.storage_options or []), "colours": list(m.colourways or [])} for m in models],
         "part_types": list(part_types),
+        "fault_parts": listing_estimate.FAULT_PARTS,
+        "battery_below": listing_estimate.BATTERY_BELOW,
+        "sell_channels": [{"id": i, "label": label} for i, label in listing_estimate.SELL_CHANNELS],
     }
 
 
@@ -516,6 +539,19 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
     photos = _clean_photos(req.photos)
     snapshot = {"title": req.title, "description": req.description[:6000], "seller": req.seller, "price": str(req.price),
                 "postage": str(req.postage), "page_adapter": req.adapter, "url": req.url, "photos": photos}
+    est: Optional[dict[str, Any]] = None
+    if req.kind == "PHONE":
+        # What you expected to make when you bought it, kept so it can be compared with what you actually made.
+        # An estimate that can't be worked out must never stop the purchase being recorded.
+        try:
+            est = await listing_estimate.estimate(session, listing_estimate.EstimateRequest(
+                phone_model_id=model.id, storage=req.storage, price=req.price, postage=req.postage,
+                sell_channel=req.sell_channel, sell_value=req.sell_value, faults=req.faults, board_fault=req.board_fault,
+                battery_health=req.battery_health, battery_na=req.battery_na, repair_cost=req.repair_cost))
+            snapshot["estimate"] = {**est, "inputs": {"channel": req.sell_channel, "faults": req.faults,
+                                                       "board_fault": req.board_fault, "battery_health": req.battery_health}}
+        except Exception:  # noqa: BLE001
+            logger.exception("Profit estimate failed for %s; importing without it", req.url)
     row = ListingImport(listing_key=await _free_key(session, key) if existing else key, site=label, url=req.url[:1000],
                         kind=req.kind, title=(req.title or None) and req.title[:300], snapshot=snapshot,
                         photo_urls=photos, photo_files=[], actor_discord_id=actor_discord_id)
@@ -533,6 +569,8 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
     if req.kind == "PHONE":
         acq = AcquisitionType.REPAIR if req.acquisition == "REPAIR" else AcquisitionType.RESALE
         extra = [f"Fault: {req.fault}"] if req.fault else []
+        if est is not None:
+            extra.append(listing_estimate.summary_line(est))
         phone = await phones_service.buy_phone(session, phones_service.BuyPhoneInput(
             manufacturer=model.manufacturer, model=model.model, variant=model.variant, storage=storage, colour=colour,
             imei=(req.imei or None), serial_number=None, carrier=None, purchase_price=total_paid,
@@ -540,6 +578,8 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
             notes=_notes(label, req, extra), location_code=None), actor_discord_id)
         row.entity_type, row.entity_id = "PHONE", phone.internal_id
         result.internal_id, result.label, result.acquisition = phone.internal_id, phone.display_name(), acq.value
+        result.estimate = est
+        result.faults_logged = await _record_faults(session, phone, req, actor_discord_id)
         result.closed_deal_id = await _close_matching_deal(session, key, phone, actor_discord_id, total_paid)
 
     elif req.kind == "DONOR":
@@ -585,6 +625,28 @@ async def open_ticket_for(session: AsyncSession, phone_internal_id: str) -> Opti
     if row is None:
         return None
     return {"id": row.internal_id, "title": row.title, "channel_id": row.discord_channel_id if row.discord_message_id else None}
+
+
+async def _record_faults(session: AsyncSession, phone: Phone, req: ImportRequest, actor: int) -> list[str]:
+    """Faults you spotted become real faults on the phone (so the ticket engine plans the repair from day one), and
+    the battery reading is stored. A battery under 80% is a fault whether or not you ticked it."""
+    if req.battery_na:
+        phone.battery_health_na = True
+    elif req.battery_health is not None and req.battery_health > 0:
+        phone.battery_health = req.battery_health
+    parts, battery_by_health = listing_estimate.effective_parts(req.faults, req.battery_health, req.battery_na)
+    for part in parts:
+        part_type = await config_service.find_part_type(session, part)
+        if part == "Battery" and battery_by_health:
+            description = f"Battery needs replacing (health {req.battery_health}%, under {listing_estimate.BATTERY_BELOW}%)"
+        else:
+            description = f"{part} needs replacing (spotted in the listing)"
+        await phones_service.add_fault(session, phone, description, actor,
+                                       required_part_type_id=part_type.id if part_type else None)
+    if req.board_fault:
+        await phones_service.add_fault(session, phone, listing_estimate.BOARD_FAULT_LABEL, actor)
+    await session.flush()
+    return parts + (["Board / water / Face ID"] if req.board_fault else [])
 
 
 async def record_photos(session: AsyncSession, import_id: int, files: list[str]) -> None:

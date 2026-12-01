@@ -205,7 +205,32 @@
     .spin { padding: 26px 0; text-align: center; color: #636366; }
     .btn { background: #1f8f4e; color: #fff; border: 0; border-radius: 99px; padding: 8px 16px; font: 600 14px/1 system-ui, sans-serif; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
     .btn:hover { background: #197a42; }
+    .sect { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e5e5ea; }
+    .sect-title { font-weight: 700; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: #636366; margin-bottom: 5px; }
+    .chipset { display: flex; flex-wrap: wrap; gap: 5px; }
+    .cbtn { border: 1px solid #c7c7cc; background: #fff; color: inherit; border-radius: 99px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+    .cbtn.on { background: #c0392b; border-color: #c0392b; color: #fff; font-weight: 600; }
+    .cbtn.gamble.on { background: #6c3483; border-color: #6c3483; }
+    .cbtn.locked { cursor: default; }
+    .battery { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
+    .profit { margin-top: 10px; border: 1px solid #d1d1d6; border-radius: 10px; padding: 10px; transition: opacity .15s; }
+    .profit.pending { opacity: .55; }
+    .prow { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin: 4px 0; }
+    .prow input { width: 92px; text-align: right; padding: 4px 7px; }
+    .mini { font-size: 11px; color: #8e8e93; }
+    .mini.right { text-align: right; }
+    .result { margin-top: 8px; padding: 9px 10px; border-radius: 8px; font-size: 13.5px; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .result b { font-size: 18px; white-space: nowrap; }
+    .result.good { background: #e3f5e9; color: #14622f; } .result.thin { background: #fff2d9; color: #7a4b00; }
+    .result.loss { background: #fde3e0; color: #8a1c14; } .result.gamble { background: #eadcf3; color: #4a1f63; }
+    .result.unknown { background: #ececf0; color: #48484a; }
+    .payup { margin-top: 6px; font-size: 13px; }
+    .notes { margin: 6px 0 0; padding-left: 16px; font-size: 11.5px; color: #8e8e93; }
+    .seg.small button { padding: 4px 2px; font-size: 12px; }
     @media (prefers-color-scheme: dark) {
+      .sect, .profit { border-color: #38383a; } .sect-title { color: #aeaeb2; } .cbtn { background: #2c2c2e; border-color: #48484a; }
+      .result.good { background: #173a24; color: #8fd6a8; } .result.thin { background: #3a2f10; color: #ffd98a; }
+      .result.loss { background: #3d1512; color: #ffb4ab; } .result.gamble { background: #2f1d3b; color: #d9b8f0; } .result.unknown { background: #2c2c2e; color: #aeaeb2; }
       .panel { background: #1c1c1e; color: #f2f2f7; box-shadow: 0 8px 32px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.12); }
       header { border-color: #38383a; } label { color: #aeaeb2; }
       input[type=text], input[type=number] { background: #2c2c2e; border-color: #48484a; }
@@ -252,8 +277,12 @@
     const state = {
       view: "loading", mode: "PHONE", scraped: null, catalog: null, analysis: null, error: null, result: null,
       photos: [], banners: [], dup: null, busy: false,
+      fault: {}, board: false,                       // parts ticked as needing replacing; "board / water / Face ID" gamble
+      est: null, estError: "", estPending: false, fetching: false,
+      touched: { sell: false, repair: false, acq: false },   // true once YOU typed a figure / chose Bought-as (so it isn't overwritten)
       f: { title: "", model: "", storage: "", colour: "", acquisition: "RESALE", price: "", postage: "", imei: "", fault: "",
-           notes: "", partType: "", qty: "1", received: false, force: false },
+           notes: "", partType: "", qty: "1", received: false, force: false,
+           battery: "", batteryNa: false, channel: "ebay", sellValue: "", repair: "" },
     };
     const refs = {};
 
@@ -293,6 +322,7 @@
       if (r.kind === "PART" && !r.received) lines.push(`Ordered. Run /receive ${r.internal_id} when it arrives.`);
       if (r.kind === "PART" && r.received) lines.push(`In stock: ${r.part_ids.join(", ")}`);
       if (r.kind === "PHONE") lines.push("Its ticket is being opened in your tasks channel.");
+      if (r.kind === "PHONE" && r.profit != null) lines.push(`Estimated profit ${signed(Number(r.profit))} (${(verdictText[r.verdict] || "").toLowerCase()}).`);
       if (r.kind === "DONOR") lines.push("Run /teardown when it arrives.");
       if (r.closed_deal_id) lines.push(`Buy-page deal #${r.closed_deal_id} marked as bought.`);
       if (r.photos_queued) lines.push(`${r.photos_queued} photo${r.photos_queued === 1 ? "" : "s"} saving in the background.`);
@@ -330,6 +360,195 @@
       refs.storageList.replaceChildren(...(m ? m.storages : []).map((s) => h("option", { value: s })));
       refs.colourList.replaceChildren(...(m ? m.colours : []).map((c) => h("option", { value: c })));
       if (refs.total) refs.total.textContent = money(total());
+      scheduleEstimate();
+    }
+
+    // ---------------------------------------------------------------- faults, battery and the profit estimate
+    const batteryValue = () => { const n = parseInt(state.f.battery, 10); return Number.isFinite(n) && n > 0 && n <= 100 ? n : null; };
+    const batteryBelow = () => (state.catalog && state.catalog.battery_below) || 80;
+    const batteryBad = () => { const n = batteryValue(); return n !== null && !state.f.batteryNa && n < batteryBelow(); };
+    const tickedParts = () => ((state.catalog && state.catalog.fault_parts) || []).filter((p) => state.fault[p]);
+    const anyFault = () => tickedParts().length > 0 || state.board || batteryBad();
+    const verdictText = { good: "Good deal", thin: "Thin margin", loss: "Loss", gamble: "Gamble: can't price the repair", unknown: "No sell value yet" };
+    const signed = (n) => (n < 0 ? "−" : "+") + money(Math.abs(n));
+
+    let estTimer = null;
+    let estSeq = 0;
+    function scheduleEstimate() {
+      clearTimeout(estTimer);
+      if (state.mode !== "PHONE") return;
+      state.estPending = true;
+      updateProfit();
+      estTimer = setTimeout(runEstimate, 300);        // wait for you to stop typing
+    }
+
+    function estimateBody() {
+      const f = state.f;
+      const m = modelByName(f.model);
+      const body = {
+        phone_model_id: m.id, storage: FB.clean(f.storage) || null, price: num(f.price), postage: num(f.postage),
+        sell_channel: f.channel, faults: tickedParts(), board_fault: state.board, battery_health: batteryValue(), battery_na: !!f.batteryNa,
+      };
+      if (state.touched.sell && num(f.sellValue) > 0) body.sell_value = num(f.sellValue);
+      if (state.touched.repair) body.repair_cost = num(f.repair);
+      return body;
+    }
+
+    async function runEstimate() {
+      if (state.mode !== "PHONE" || !panelHost) return;
+      if (!modelByName(state.f.model)) { state.est = null; state.estError = ""; state.estPending = false; updateProfit(); return; }
+      const seq = ++estSeq;
+      const res = await FB.api("POST", "/ext/v1/estimate", estimateBody());
+      if (seq !== estSeq || !panelHost) return;       // a newer one is on its way: ignore this stale answer
+      state.estPending = false;
+      if (res.ok) { state.est = res; state.estError = ""; }
+      else { state.est = null; state.estError = res.error || "Couldn't work out the profit."; }
+      updateProfit();
+    }
+
+    async function fetchPrice() {
+      const m = modelByName(state.f.model);
+      if (!m || state.fetching) return;
+      state.fetching = true; updateProfit();
+      const res = await FB.api("POST", "/ext/v1/price/refresh", { phone_model_id: m.id, storage: FB.clean(state.f.storage) || null });
+      state.fetching = false;
+      if (!res.ok) { state.banners = state.banners.filter((b) => b.kind !== "err"); state.banners.push({ kind: "err", text: res.error || "Couldn't fetch a price." }); render(); return; }
+      await runEstimate();
+    }
+
+    // Everything the form shows that depends on the ticked faults / battery, updated in place (no re-render, so typing isn't interrupted).
+    function refreshFaultUI() {
+      for (const [part, btn] of Object.entries(refs.chips || {})) {
+        const locked = part === "Battery" && batteryBad();
+        btn.classList.toggle("on", locked || !!state.fault[part]);
+        btn.classList.toggle("locked", locked);
+        btn.title = locked ? `Battery health is under ${batteryBelow()}%: a new battery is needed` : "";
+      }
+      if (refs.boardChip) refs.boardChip.classList.toggle("on", state.board);
+      if (refs.batteryNote) {
+        const n = batteryValue();
+        refs.batteryNote.className = "note" + (batteryBad() ? " bad" : "");
+        refs.batteryNote.textContent = state.f.batteryNa ? "No reading (often a non-genuine battery): tick Battery if you'll replace it."
+          : batteryBad() ? `Under ${batteryBelow()}%: a new battery is added to the repair.`
+          : n !== null ? `${batteryBelow()}% or more: fine.` : `Under ${batteryBelow()}% means a new battery is needed.`;
+      }
+      if (!state.touched.acq) {
+        state.f.acquisition = anyFault() ? "REPAIR" : "RESALE";
+        for (const [k, btn] of Object.entries(refs.acqBtns || {})) btn.classList.toggle("on", state.f.acquisition === k);
+      }
+      scheduleEstimate();
+    }
+
+    function faultsSection() {
+      const cat = state.catalog;
+      refs.chips = {};
+      const chips = (cat.fault_parts || []).map((part) => {
+        const btn = h("button", { type: "button", class: "cbtn", text: part,
+          onclick: () => { if (part === "Battery" && batteryBad()) return; state.fault[part] = !state.fault[part]; refreshFaultUI(); } });
+        refs.chips[part] = btn;
+        return btn;
+      });
+      refs.boardChip = h("button", { type: "button", class: "cbtn gamble", text: "Board / water / Face ID",
+        title: "These can't be priced, so the estimate is marked as a gamble",
+        onclick: () => { state.board = !state.board; refreshFaultUI(); } });
+      refs.batteryNote = h("div", { class: "note" });
+      const naBox = h("input", { type: "checkbox", checked: state.f.batteryNa, onchange: (e) => { state.f.batteryNa = e.target.checked; refreshFaultUI(); } });
+      const kidsOut = [
+        h("div", { class: "sect-title", text: "Faults to replace (cracked = replace)" }),
+        h("div", { class: "chipset" }, chips, refs.boardChip),
+        h("div", { class: "battery" },
+          field("Battery health %", textInput("battery", { inputmode: "numeric", placeholder: "e.g. 87", after: refreshFaultUI })),
+          h("label", { class: "check" }, naBox, "No reading")),
+        refs.batteryNote,
+      ];
+      queueMicrotask(() => { refreshFaultUI(); });
+      return h("div", { class: "sect" }, kidsOut);
+    }
+
+    function buildProfitBox() {
+      const f = state.f;
+      const p = (refs.p = {});
+      p.sellInput = h("input", { type: "text", inputmode: "decimal", value: f.sellValue, placeholder: "0.00",
+        oninput: (e) => { f.sellValue = e.target.value; state.touched.sell = FB.clean(e.target.value) !== ""; scheduleEstimate(); } });
+      p.repairInput = h("input", { type: "text", inputmode: "decimal", value: f.repair, placeholder: "0.00",
+        oninput: (e) => { f.repair = e.target.value; state.touched.repair = FB.clean(e.target.value) !== ""; scheduleEstimate(); } });
+      p.sellMini = h("div", { class: "mini" });
+      p.fetchBox = h("div");
+      p.channelBtns = {};
+      const channelRow = h("div", { class: "seg small" }, (state.catalog.sell_channels || []).map((c) => {
+        const btn = h("button", { type: "button", class: f.channel === c.id ? "on" : "", text: c.label, onclick: () => {
+          f.channel = c.id;
+          for (const [id, b] of Object.entries(p.channelBtns)) b.classList.toggle("on", id === c.id);
+          try { chrome.storage.local.set({ sellChannel: c.id }); } catch (_) { /* not available: just don't remember it */ }
+          scheduleEstimate();
+        } });
+        p.channelBtns[c.id] = btn;
+        return btn;
+      }));
+      p.costs = h("span"); p.costsMini = h("div", { class: "mini right" });
+      p.paid = h("span"); p.repairMini = h("div", { class: "mini right" });
+      p.resultLabel = h("span"); p.resultValue = h("b");
+      p.result = h("div", { class: "result unknown" }, p.resultLabel, p.resultValue);
+      p.payup = h("div", { class: "payup" });
+      p.notes = h("ul", { class: "notes" });
+      p.box = h("div", { class: "profit" },
+        h("div", { class: "sect-title", text: "Profit estimate" }),
+        h("div", { class: "prow" }, h("span", { text: "Sell value £" }), p.sellInput),
+        p.sellMini, p.fetchBox,
+        h("div", { class: "mini", style: "margin:6px 0 3px", text: "Sell on" }), channelRow,
+        h("div", { class: "prow" }, h("span", { text: "Selling costs" }), p.costs), p.costsMini,
+        h("div", { class: "prow" }, h("span", { text: "You pay" }), p.paid),
+        h("div", { class: "prow" }, h("span", { text: "Repair £" }), p.repairInput), p.repairMini,
+        p.result, p.payup, p.notes);
+      queueMicrotask(updateProfit);
+      return p.box;
+    }
+
+    // Fill the profit box from the latest estimate. Only text and classes change: the two inputs are never rebuilt.
+    function updateProfit() {
+      const p = refs.p;
+      if (!p || !p.box) return;
+      const f = state.f;
+      const est = state.est;
+      p.box.classList.toggle("pending", state.estPending);
+      const paid = num(f.price) + num(f.postage);
+      p.paid.textContent = money(paid);
+      if (!est) {
+        p.result.className = "result unknown";
+        p.resultLabel.textContent = state.estError || (modelByName(f.model) ? "Working it out ..." : "Pick a model to see the profit.");
+        p.resultValue.textContent = "";
+        for (const el of [p.sellMini, p.costsMini, p.repairMini, p.payup]) el.textContent = "";
+        p.costs.textContent = "–";
+        p.fetchBox.replaceChildren(); p.notes.replaceChildren();
+        return;
+      }
+      if (!state.touched.sell) { p.sellInput.value = est.sell_value.amount || ""; f.sellValue = p.sellInput.value; }
+      if (!state.touched.repair) { p.repairInput.value = Number(est.repair.total) > 0 ? est.repair.total : ""; f.repair = p.repairInput.value; }
+      p.sellMini.textContent = est.sell_value.amount ? `Based on ${est.sell_value.label}` : "No price data for this model and storage.";
+      const sc = est.selling_costs;
+      p.costs.textContent = sc ? "−" + money(Number(sc.total)) : "–";
+      p.costsMini.textContent = sc ? `fees £${sc.fees} · postage £${sc.postage} · packaging £${sc.packaging}` : "";
+      p.repairMini.textContent = est.repair.overridden ? "entered by you" : (est.repair.basis || (est.repair.parts.length ? "" : "no faults ticked"));
+
+      p.fetchBox.replaceChildren(...(est.sell_value.needs_price ? [
+        h("button", { type: "button", class: "secondary", style: "margin:4px 0 2px;padding:6px 10px;font-size:12px", disabled: state.fetching,
+          text: state.fetching ? "Fetching from eBay ..." : "Add to watchlist & fetch price", onclick: fetchPrice }),
+        h("div", { class: "mini", text: "The buy page will also watch this model for deals." }),
+      ] : []));
+
+      if (paid <= 0) {
+        p.result.className = "result unknown";
+        p.resultLabel.textContent = "Enter what you're paying to see the profit.";
+        p.resultValue.textContent = "";
+        p.payup.textContent = "";
+      } else {
+        p.result.className = "result " + est.verdict;
+        p.resultLabel.textContent = verdictText[est.verdict] + (est.roi_pct != null ? ` · ROI ${est.roi_pct}%` : "");
+        p.resultValue.textContent = est.profit != null ? signed(Number(est.profit)) : "";
+        p.payup.textContent = est.pay_up_to ? `Pay up to ${money(Number(est.pay_up_to.total))} all-in (item ${money(Number(est.pay_up_to.item))}) for ` +
+          `£${est.thresholds.min_profit} profit and ${est.thresholds.min_roi}% ROI.` : "";
+      }
+      p.notes.replaceChildren(...est.notes.map((n) => h("li", { text: n })));
     }
 
     function formView() {
@@ -340,7 +559,7 @@
       refs.modelNote = h("div", { class: "note" });
       refs.total = h("b", { text: money(total()) });
       refs.modelInput = textInput("model", { list: "fb-models", placeholder: "e.g. iPhone 13 Pro", after: updateModelHints });
-      const upd = () => { refs.total.textContent = money(total()); };
+      const upd = () => { refs.total.textContent = money(total()); scheduleEstimate(); };
       const isPart = state.mode === "PART";
       const isPhone = state.mode === "PHONE";
 
@@ -365,13 +584,20 @@
       ];
       if (isPart) kids.push(field("Part", textInput("partType", { list: "fb-parts", placeholder: "Screen, Battery ..." })));
       if (!isPart) kids.push(h("div", { class: "row" },
-        field("Storage", textInput("storage", { list: "fb-storage", placeholder: "256GB" })),
+        field("Storage", textInput("storage", { list: "fb-storage", placeholder: "256GB", after: scheduleEstimate })),
         field("Colour", textInput("colour", { list: "fb-colour" }))));
       else kids.push(field(h("span", {}, "Colour ", h("small", { text: "(optional)" })), textInput("colour", { list: "fb-colour" })));
 
+      refs.acqBtns = {};
       if (isPhone) kids.push(h("div", {}, h("label", {}, "Bought as"), h("div", { class: "seg" },
-        [["RESALE", "Resale"], ["REPAIR", "Repair"]].map(([k, label]) =>
-          h("button", { type: "button", class: f.acquisition === k ? "on" : "", text: label, onclick: () => { f.acquisition = k; render(); } })))));
+        [["RESALE", "Resale"], ["REPAIR", "Repair"]].map(([k, label]) => {
+          const btn = h("button", { type: "button", class: f.acquisition === k ? "on" : "", text: label, onclick: () => {
+            f.acquisition = k; state.touched.acq = true;           // you chose: stop switching it for you
+            for (const [id, b] of Object.entries(refs.acqBtns)) b.classList.toggle("on", id === k);
+          } });
+          refs.acqBtns[k] = btn;
+          return btn;
+        }))));
 
       kids.push(h("div", { class: "row" },
         field(isPart ? "Price each (£)" : "Item price (£)", textInput("price", { inputmode: "decimal", after: upd })),
@@ -380,6 +606,7 @@
         field("Quantity", textInput("qty", { inputmode: "numeric", after: upd })),
         h("label", { class: "check" }, h("input", { type: "checkbox", checked: f.received, onchange: (e) => { f.received = e.target.checked; } }), "Already received")));
       kids.push(h("div", { class: "total" }, h("span", { text: "Total paid" }), refs.total));
+      if (isPhone) kids.push(faultsSection(), buildProfitBox());
 
       if (isPhone) kids.push(field(h("span", {}, "IMEI ", h("small", { text: "(optional)" })), textInput("imei", { inputmode: "numeric" })));
       if (!isPart) kids.push(field(h("span", {}, isPhone ? "Fault " : "What's wrong with it ", h("small", { text: "(optional)" })), textInput("fault", {})));
@@ -422,7 +649,14 @@
         notes: FB.clean(f.notes) || null, photos: state.photos.filter((p) => p.on).map((p) => p.url), force: !!f.force, adapter: s.adapter,
       };
       if (kind !== "PART") { body.storage = FB.clean(f.storage) || null; body.fault = FB.clean(f.fault) || null; }
-      if (kind === "PHONE") { body.acquisition = f.acquisition; body.imei = FB.clean(f.imei) || null; }
+      if (kind === "PHONE") {
+        body.acquisition = f.acquisition; body.imei = FB.clean(f.imei) || null;
+        // what the profit estimate was based on: the bot recomputes it and keeps it with the phone
+        body.sell_channel = f.channel; body.faults = tickedParts(); body.board_fault = state.board;
+        body.battery_health = batteryValue(); body.battery_na = !!f.batteryNa;
+        if (state.touched.sell && num(f.sellValue) > 0) body.sell_value = num(f.sellValue);
+        if (state.touched.repair) body.repair_cost = num(f.repair);
+      }
       if (kind === "PART") {
         body.part_type = FB.clean(f.partType); body.quantity = Math.max(1, parseInt(f.qty, 10) || 1); body.received = !!f.received;
       }
@@ -479,6 +713,19 @@
     f.postage = scraped.postage != null || scraped.fees != null ? String(Math.round(post * 100) / 100) : "";
     state.photos = scraped.photos.map((url) => ({ url, on: true }));
     state.dup = analysis.duplicate || null;
+    // Faults the listing text mentions, read by the same scanner the buy page uses. Only a starting point: tick or untick freely.
+    const hints = analysis.fault_hints || {};
+    for (const part of hints.parts || []) if ((catalog.fault_parts || []).includes(part)) state.fault[part] = true;
+    if (hints.battery_health) f.battery = String(hints.battery_health);
+    if (hints.board_reason) {
+      state.board = true;
+      state.banners.push({ kind: "info", text: `The listing mentions ${hints.board_reason}. That can't be priced, so this is a gamble.` });
+    }
+    if (anyFault()) f.acquisition = "REPAIR";
+    try {
+      const saved = await chrome.storage.local.get({ sellChannel: "ebay" });
+      if ((catalog.sell_channels || []).some((c) => c.id === saved.sellChannel)) f.channel = saved.sellChannel;
+    } catch (_) { /* storage unavailable: default to eBay */ }
     for (const flag of sug.flags || []) state.banners.push({ kind: "info", text: flag });
     if (scraped.currency && scraped.currency !== "GBP") state.banners.push({ kind: "info", text: `The listing price looks like ${scraped.currency}, not £. Check it.` });
     if (scraped.price == null) state.banners.push({ kind: "info", text: "Couldn't read the price from this page: type it in." });

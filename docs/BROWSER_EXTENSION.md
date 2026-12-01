@@ -48,6 +48,45 @@ Up to `EXTENSION_PHOTOS_PER_LISTING` (6) photos are saved on the Pi in the `list
 Only the files go. The URL, listing text and price stay for good, so duplicate detection keeps working.
 View them with `docker compose cp bot:/data/listing_photos/IP-000123 .`.
 
+## Profit estimate (Phone tab)
+
+The panel shows what you'd make before you commit, using the **same rules as your buy page** (the code is shared, so a
+phone is worth the same on both screens):
+
+```
+profit = sell value - selling costs - what you pay (item + postage + fees) - repair cost
+ROI    = profit / (what you pay + repair cost)
+```
+
+| Part | Where it comes from |
+|---|---|
+| **Sell value** | Your `/pricing` data for that model and storage: the latest *working-phone* price (asking-price data is cut by your haircut). Falls back to a model-wide price, then the model's default price. Type your own to override it. |
+| **Selling costs** | Your eBay fee settings, plus postage out and packaging. **Sell on** picks the channel: only eBay charges you a fee; Vinted, Facebook and Other don't. Postage and packaging are deducted on every channel (deliberately cautious: it assumes you absorb them). Your choice is remembered. |
+| **Repair cost** | Each ticked part is priced from **what you actually paid for it on that exact model** (last 10 buys), then your defaults, then built-in placeholders, plus your contingency % and labour. You can type your own total. |
+| **Verdict** | 🟢 Good (clears your minimum profit **and** minimum ROI) · 🟠 Thin · 🔴 Loss · 🟣 Gamble · grey = no sell value. |
+| **Pay up to** | The most you can pay all-in and still clear both minimums, with the item price to offer. |
+
+**Faults.** Tick the parts that need replacing (Screen, Back Glass, Battery, Charging Port, cameras, speaker, housing,
+home button). They're pre-ticked from the listing text by the buy page's own fault scanner. A cracked screen or back glass
+is just a fault that needs replacing. Water damage, no power, Face ID and board faults **can't be priced**, so they make
+the estimate a *gamble* (the repair cost leaves them out).
+
+**Battery health.** Enter the %. **Under 80% a new battery is added to the repair automatically**; 80% and above is
+fine. If there's no reading (often a non-genuine battery) tick **No reading**: it isn't assumed bad, but you're told.
+
+**Sell value missing?** If the bot has no price for that model and storage, **Add to watchlist & fetch price** asks eBay
+for one. This needs `EBAY_CLIENT_ID` / `EBAY_CLIENT_SECRET` (as for `/pricing`), and it puts the model on the same
+watchlist the buy page scans, so the bot will also start watching it for deals.
+
+**What's saved when you log it.** Ticked faults (and a battery under 80%) become **real faults on the phone**, so its
+repair steps are planned from day one. The battery reading is stored on the phone. The estimate (sell value, costs,
+repair, profit, ROI, the inputs) is kept with the listing and summarised in the phone's notes
+(`Estimate at purchase: …`), and shown in the Discord confirmation, so you can compare it with what you actually
+make. The phone's *purchase price* stays exactly what you paid: the repair cost is a preview, so it isn't counted twice
+when you later fit real parts.
+
+Parts and Donor tabs have no profit estimate.
+
 ## Setup
 
 ### 1. On the Pi
@@ -132,6 +171,7 @@ without exposing anything, use [Tailscale](https://tailscale.com) (free for pers
 | "rejected the key" | Key differs from `.env`. Remember to restart the bot after changing `.env`. |
 | "Too many wrong keys" | Wait 5 minutes. |
 | "Not in your catalog" | `/config phone-models add`, then reopen the panel. |
+| "eBay price lookups aren't set up" | Set `EBAY_CLIENT_ID` and `EBAY_CLIENT_SECRET` in `.env` and restart, or just type a sell value. |
 | Fields empty / button floating | The site changed its page layout. See below. |
 | API doesn't start | `docker compose logs bot` explains (key too short, no buyer ID, port in use). The rest of the bot is unaffected. |
 
@@ -182,6 +222,7 @@ logs either `Task engine ready: posting tickets to #…` or the exact reason it 
 - A part order line is for one exact model. A part that fits several models (e.g. an iPhone 11 / 12 battery) is
   logged for one; add the others afterwards with `/part-models`.
 - Prices are assumed to be in £. If a page shows another currency the panel warns you.
+- The sell value is only as good as your `/pricing` data. An estimate based on asking prices or a model's default price is labelled as such.
 - Chrome and Chromium browsers only (Manifest V3).
 
 ## For developers

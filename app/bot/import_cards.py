@@ -7,7 +7,7 @@ import discord
 
 from app.bot.deal_cards import _resolve_channel
 from app.db import session_scope
-from app.services import config_service, listing_imports
+from app.services import config_service, listing_estimate, listing_imports
 from app.services.listing_imports import ImportResult
 
 logger = logging.getLogger(__name__)
@@ -24,6 +24,13 @@ def import_embed(result: ImportResult) -> discord.Embed:
     e.add_field(name="From", value=result.site_label, inline=True)
     if result.kind == "PHONE":
         e.add_field(name="Type", value="Repair" if result.acquisition == "REPAIR" else "Resale", inline=True)
+        if result.estimate and result.estimate.get("profit") is not None:
+            est = result.estimate
+            icon = {"good": "🟢", "thin": "🟠", "loss": "🔴", "gamble": "🎲"}.get(est["verdict"], "⚪")
+            roi = f" · ROI {est['roi_pct']}%" if est.get("roi_pct") is not None else ""
+            e.add_field(name="Est. profit", value=f"{icon} {listing_estimate.signed_money(est['profit'])}{roi}\nsells £{est['sell_value']['amount']} · repair £{est['repair']['total']}", inline=True)
+        if result.faults_logged:
+            e.add_field(name="🔧 Faults logged", value=", ".join(result.faults_logged)[:500], inline=True)
         if result.ticket:
             where = f" in <#{result.ticket['channel_id']}>" if result.ticket.get("channel_id") else " (will appear in the tasks channel)"
             e.add_field(name="🎫 Ticket", value=f"`{result.ticket['id']}` {result.ticket['title']}{where}", inline=False)

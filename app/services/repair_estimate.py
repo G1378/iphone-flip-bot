@@ -233,6 +233,9 @@ class RepairEstimate:
     is_flat_assumption: bool = False       # no fault was named: used the flat default
     board_reason: Optional[str] = None     # set => can't be priced; caller should skip the listing
     battery_health: Optional[int] = None
+    lines: list[dict] = field(default_factory=list)     # [{"part", "cost", "why"}] one per part, for showing the workings
+    contingency: Decimal = Decimal("0")
+    labour: Decimal = Decimal("0")
 
 
 async def estimate_repair(session: AsyncSession, phone_model: PhoneModelConfig, text: str,
@@ -246,9 +249,19 @@ async def estimate_repair(session: AsyncSession, phone_model: PhoneModelConfig, 
         return RepairEstimate(cost=flat_fallback, basis=f"no specific fault named: flat £{flat_fallback} assumption",
                               parts=[], is_flat_assumption=True, battery_health=faults.battery_health)
 
+    return await price_parts(session, phone_model, faults.parts, flat_fallback, settings, battery_health=faults.battery_health)
+
+
+async def price_parts(session: AsyncSession, phone_model: PhoneModelConfig, parts: list[str], flat_fallback: Decimal,
+                      settings: Optional[RepairSettings] = None, battery_health: Optional[int] = None) -> RepairEstimate:
+    """The cost of replacing these parts on this model: what YOU paid for each (last 10 buys) -> your defaults ->
+    the built-in placeholder -> the flat fallback, plus contingency and labour. Shared by the deal scanner (parts found
+    in listing text) and the browser extension (parts you tick)."""
+    settings = settings or await load_settings(session)
     pieces: list[str] = []
+    lines: list[dict] = []
     parts_total = Decimal("0")
-    for part in faults.parts:
+    for part in parts:
         own = await own_part_cost(session, part, phone_model.id, settings)
         if own:
             price, why = own[0], f"your avg of {own[1]} buy{'s' if own[1] != 1 else ''}"
@@ -258,6 +271,7 @@ async def estimate_repair(session: AsyncSession, phone_model: PhoneModelConfig, 
             price, why = flat_fallback, "flat assumption"
         parts_total += price
         pieces.append(f"{part.lower()} £{price:.0f} ({why})")
+        lines.append({"part": part, "cost": price, "why": why})
     contingency = (parts_total * settings.contingency_pct / Decimal("100")).quantize(TWO, rounding=ROUND_HALF_UP)
     cost = (parts_total + contingency + settings.labour).quantize(TWO, rounding=ROUND_HALF_UP)
     extras = []
@@ -266,4 +280,5 @@ async def estimate_repair(session: AsyncSession, phone_model: PhoneModelConfig, 
     if settings.labour:
         extras.append(f"£{settings.labour} labour")
     basis = " + ".join(pieces + extras)
-    return RepairEstimate(cost=cost, basis=basis, parts=faults.parts, battery_health=faults.battery_health)
+    return RepairEstimate(cost=cost, basis=basis, parts=list(parts), battery_health=battery_health, lines=lines,
+                          contingency=contingency, labour=settings.labour)

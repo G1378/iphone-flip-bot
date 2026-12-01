@@ -225,6 +225,69 @@ async def average_repair_cost_for_model(session: AsyncSession, phone_model_id: i
 
 
 @dataclass
+class SaleCosts:
+    """What it costs to sell a phone for `resale`: the channel's fee plus postage out and packaging."""
+    fees: Decimal
+    postage: Decimal
+    packaging: Decimal
+    fee_pct: Decimal
+    fee_fixed: Decimal
+
+    @property
+    def total(self) -> Decimal:
+        return (self.fees + self.postage + self.packaging).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+
+
+async def sale_cost_breakdown(session: AsyncSession, resale: Decimal, channel: str = "ebay") -> SaleCosts:
+    """The single definition of "what selling costs", used by the buy page's recommendation and by the browser
+    extension's profit estimate. Only eBay charges the seller a fee (your eBay fee settings); Vinted and Facebook
+    don't. Postage and packaging use your defaults on every channel (deliberately cautious: it assumes you absorb them)."""
+    fee_pct = await config_service.get_setting_decimal(session, "ebay_fee_pct_assumption", Decimal("12.8"))
+    fee_fixed = await config_service.get_setting_decimal(session, "ebay_fixed_fee_assumption", Decimal("0.30"))
+    postage = await config_service.get_setting_decimal(session, "default_postage_cost", Decimal("2.98"))
+    packaging = await config_service.get_setting_decimal(session, "default_packaging_cost", Decimal("1.00"))
+    if channel != "ebay":
+        fee_pct, fee_fixed = Decimal("0"), Decimal("0")
+    fees = (resale * fee_pct / Decimal("100") + fee_fixed).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+    return SaleCosts(fees=fees, postage=postage, packaging=packaging, fee_pct=fee_pct, fee_fixed=fee_fixed)
+
+
+def apply_haircut(price: Decimal, is_estimate: bool, haircut_pct: Decimal) -> Decimal:
+    """Asking prices overstate what phones sell for; shave them before trusting them."""
+    if is_estimate and haircut_pct > 0:
+        return (price * (Decimal("100") - haircut_pct) / Decimal("100")).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+    return price
+
+
+@dataclass
+class ResaleValue:
+    amount: Optional[Decimal]
+    source: str                                  # SOLD | ASKING | MODEL_DEFAULT | NONE
+    observed_at: Optional[dt.datetime] = None
+    sample_count: Optional[int] = None
+    haircut_pct: Decimal = Decimal("0")
+
+
+async def resale_value(session: AsyncSession, phone_model_id: int, storage: Optional[str]) -> ResaleValue:
+    """What a working one of these sells for: the latest USED price observation for this model and storage (after the
+    asking-price haircut, if it is based on asking prices), else a model-wide observation, else the model's default
+    sale price. NONE if the bot has no idea."""
+    haircut = await config_service.get_setting_decimal(session, "asking_price_haircut_pct", Decimal("0"))
+    obs = await latest_observation(session, phone_model_id, storage, PriceConditionBucket.USED)
+    if obs is None and storage is not None:
+        obs = await latest_observation(session, phone_model_id, None, PriceConditionBucket.USED)
+    if obs is not None:
+        is_estimate = obs.source == PriceDataSource.ACTIVE_LISTING_ESTIMATE
+        return ResaleValue(amount=apply_haircut(obs.median_price, is_estimate, haircut),
+                           source="ASKING" if is_estimate else "SOLD", observed_at=obs.observed_at,
+                           sample_count=obs.sample_count, haircut_pct=haircut if is_estimate else Decimal("0"))
+    model = await session.get(PhoneModelConfig, phone_model_id)
+    if model is not None and model.default_sale_price:
+        return ResaleValue(amount=model.default_sale_price, source="MODEL_DEFAULT")
+    return ResaleValue(amount=None, source="NONE")
+
+
+@dataclass
 class PriceRecommendation:
     phone_model: PhoneModelConfig
     storage: Optional[str]
@@ -245,10 +308,6 @@ async def compute_recommendation(session: AsyncSession, entry: PriceWatchlistEnt
     used_obs = await latest_observation(session, entry.phone_model_id, entry.storage, PriceConditionBucket.USED)
     faulty_obs = await latest_observation(session, entry.phone_model_id, entry.storage, PriceConditionBucket.FAULTY)
 
-    fee_pct = await config_service.get_setting_decimal(session, "ebay_fee_pct_assumption", Decimal("12.8"))
-    fee_fixed = await config_service.get_setting_decimal(session, "ebay_fixed_fee_assumption", Decimal("0.30"))
-    postage = await config_service.get_setting_decimal(session, "default_postage_cost", Decimal("2.98"))
-    packaging = await config_service.get_setting_decimal(session, "default_packaging_cost", Decimal("1.00"))
     min_profit = await config_service.get_setting_decimal(session, "min_profit_gbp", Decimal("20.00"))
     haircut = await config_service.get_setting_decimal(session, "asking_price_haircut_pct", Decimal("0"))
 
@@ -262,13 +321,11 @@ async def compute_recommendation(session: AsyncSession, entry: PriceWatchlistEnt
     sale_costs = None
     is_estimate = False
     if used_obs:
-        resale_price = used_obs.median_price
         is_estimate = used_obs.source == PriceDataSource.ACTIVE_LISTING_ESTIMATE
-        if is_estimate and haircut > 0:
-            # Asking prices overstate what phones sell for; shave them before trusting them.
-            resale_price = (resale_price * (Decimal("100") - haircut) / Decimal("100")).quantize(TWO_DP, rounding=ROUND_HALF_UP)
-        estimated_fees = (resale_price * fee_pct / Decimal("100") + fee_fixed).quantize(TWO_DP, rounding=ROUND_HALF_UP)
-        sale_costs = (estimated_fees + postage + packaging).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+        resale_price = apply_haircut(used_obs.median_price, is_estimate, haircut)
+        costs = await sale_cost_breakdown(session, resale_price)
+        estimated_fees, postage, packaging = costs.fees, costs.postage, costs.packaging
+        sale_costs = costs.total
         recommended_used = (resale_price - estimated_fees - postage - packaging - min_profit).quantize(TWO_DP, rounding=ROUND_HALF_UP)
         # Faulty buy price = expected resale-after-repair minus repair cost
         # minus the same sale-side costs minus target profit (per confirmed

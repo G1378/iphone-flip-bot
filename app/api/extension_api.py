@@ -5,7 +5,9 @@ services: an import here goes through exactly the code `/buy` uses.
 Endpoints (all need `Authorization: Bearer <EXTENSION_API_KEY>`):
   GET  /ext/v1/ping      check the address and the key
   GET  /ext/v1/catalog   phone models (with storage sizes and colours) and part types, for the panel's dropdowns
-  POST /ext/v1/analyse   {url, title, description} -> duplicate warning + a best guess at the form
+  POST /ext/v1/analyse   {url, title, description} -> duplicate warning, a best guess at the form, faults the text mentions
+  POST /ext/v1/estimate  the profit estimate (sell value, selling costs, repair, profit, ROI, pay-up-to), read-only
+  POST /ext/v1/price/refresh  {phone_model_id, storage} add to the price watchlist and fetch a price from eBay
   POST /ext/v1/import    the Bought button
 
 Security: a single shared key (this is a one-person tool), compared in constant time; 10 wrong keys from one
@@ -26,7 +28,9 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from app.db import session_scope
-from app.services import config_service, listing_imports, listing_photos
+from app.integrations.ebay.interface import EbayApiError, EbayNotConfiguredError
+from app.models.config_models import PhoneModelConfig
+from app.services import config_service, listing_estimate, listing_imports, listing_photos, pricing
 from app.services.listing_imports import DuplicateListingError, ImportRequest, ImportResult, ListingImportError
 from app.services.orders import OrderError
 
@@ -70,11 +74,14 @@ class ExtensionApi:
         on_imported: Optional[Callable[[ImportResult], Awaitable[None]]] = None,
         on_deal_closed: Optional[Callable[[int], Awaitable[None]]] = None,
         http_client: Optional[httpx.AsyncClient] = None,
+        ebay_client: Any = None,
     ) -> None:
         self.api_key, self.actor_id, self.host, self.port = api_key, actor_id, host, port
         self.scope = scope
         self.on_imported, self.on_deal_closed = on_imported, on_deal_closed
         self.http_client = http_client            # tests pass a mock transport here; None = a normal client per import
+        self.ebay_client = ebay_client            # for price lookups; None / unconfigured = "fetch price" is unavailable
+        self._price_refreshed: dict[tuple, float] = {}   # (model, storage) -> when last fetched (a 60s cooldown)
         self.throttle = _AuthThrottle()
         self._runner: Optional[web.AppRunner] = None
         self._tasks: set[asyncio.Task] = set()
@@ -86,6 +93,8 @@ class ExtensionApi:
             web.get("/ext/v1/ping", self.ping),
             web.get("/ext/v1/catalog", self.catalog),
             web.post("/ext/v1/analyse", self.analyse),
+            web.post("/ext/v1/estimate", self.estimate),
+            web.post("/ext/v1/price/refresh", self.refresh_price),
             web.post("/ext/v1/import", self.import_listing),
         ])
         return app
@@ -109,6 +118,10 @@ class ExtensionApi:
         except config_service.UnknownPhoneModelError as e:
             return _error(422, "unknown_model", str(e), suggestions=e.suggestions,
                           hint="Add it in Discord first with /config phone-models add, then reload the panel.")
+        except EbayNotConfiguredError as e:
+            return _error(422, "ebay_not_configured", str(e) or "eBay price lookups aren't set up (EBAY_CLIENT_ID / EBAY_CLIENT_SECRET).")
+        except EbayApiError as e:
+            return _error(502, "ebay_error", f"eBay said no: {e}")
         except (ListingImportError, OrderError, ValueError) as e:
             return _error(422, "invalid", str(e))
         except ValidationError as e:
@@ -146,6 +159,42 @@ class ExtensionApi:
         async with self.scope() as session:
             out = await listing_imports.analyse(session, url, title, description)
         return web.json_response({"ok": True, **out})
+
+    async def estimate(self, request: web.Request) -> web.Response:
+        req = listing_estimate.EstimateRequest.model_validate(await self._json(request))
+        async with self.scope() as session:
+            out = await listing_estimate.estimate(session, req)
+        return web.json_response({"ok": True, **out})
+
+    PRICE_COOLDOWN = 60.0
+
+    async def refresh_price(self, request: web.Request) -> web.Response:
+        """Put this model and storage on the price watchlist and fetch its price now. Note it's the same watchlist the
+        buy page scans, so the model is watched for deals from here on (that's what /pricing watch does too)."""
+        data = await self._json(request)
+        ebay = self.ebay_client
+        if ebay is None or not getattr(ebay, "buy_apis_configured", False):
+            return _error(422, "ebay_not_configured",
+                          "eBay price lookups aren't set up (EBAY_CLIENT_ID and EBAY_CLIENT_SECRET in the bot's .env).")
+        try:
+            model_id = int(data.get("phone_model_id"))
+        except (TypeError, ValueError):
+            raise ListingImportError("phone_model_id: required")
+        storage = config_service.normalise_storage(str(data["storage"])) if data.get("storage") else None
+        key = (model_id, storage)
+        async with self.scope() as session:
+            model = await session.get(PhoneModelConfig, model_id)
+            if model is None or not model.active:
+                raise ListingImportError("That phone model isn't in the catalog any more. Reload the panel.")
+            last = self._price_refreshed.get(key)
+            if last is None or time.monotonic() - last > self.PRICE_COOLDOWN:
+                entry = await pricing.add_to_watchlist(session, model, storage, self.actor_id)
+                created = await pricing.refresh_entry(session, entry, ebay, self.actor_id)
+                if not created:
+                    raise ListingImportError("eBay didn't return any prices for that model and storage. Type a sell value instead.")
+                self._price_refreshed[key] = time.monotonic()
+            rv = await pricing.resale_value(session, model.id, storage)
+        return web.json_response({"ok": True, "amount": listing_estimate.money(rv.amount), "source": rv.source})
 
     async def import_listing(self, request: web.Request) -> web.Response:
         req = ImportRequest.model_validate(await self._json(request))

@@ -95,6 +95,7 @@ class FlipBot(commands.Bot):
             api_key=settings.extension_api_key.strip(), actor_id=settings.extension_actor_id,
             host=settings.extension_api_host, port=settings.extension_api_port,
             on_imported=lambda result: announce_import(self, result), on_deal_closed=lambda alert_id: self._refresh_deals([alert_id]),
+            ebay_client=self.ebay_client,
         )
         try:
             await api.start()
