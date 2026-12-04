@@ -211,6 +211,7 @@
     .cbtn { border: 1px solid #c7c7cc; background: #fff; color: inherit; border-radius: 99px; padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; }
     .cbtn.on { background: #c0392b; border-color: #c0392b; color: #fff; font-weight: 600; }
     .cbtn.gamble.on { background: #6c3483; border-color: #6c3483; }
+    .cbtn.faceid.on { background: #b9770e; border-color: #b9770e; }
     .cbtn.locked { cursor: default; }
     .battery { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: end; }
     .profit { margin-top: 10px; border: 1px solid #d1d1d6; border-radius: 10px; padding: 10px; transition: opacity .15s; }
@@ -277,7 +278,7 @@
     const state = {
       view: "loading", mode: "PHONE", scraped: null, catalog: null, analysis: null, error: null, result: null,
       photos: [], banners: [], dup: null, busy: false,
-      fault: {}, board: false,                       // parts ticked as needing replacing; "board / water / Face ID" gamble
+      fault: {}, board: false, faceId: false,        // parts to replace; water/no-power/board gamble; Face ID (unfixable: cuts the sell value)
       est: null, estError: "", estPending: false, fetching: false,
       touched: { sell: false, repair: false, acq: false },   // true once YOU typed a figure / chose Bought-as (so it isn't overwritten)
       f: { title: "", model: "", storage: "", colour: "", acquisition: "RESALE", price: "", postage: "", imei: "", fault: "",
@@ -387,7 +388,8 @@
       const m = modelByName(f.model);
       const body = {
         phone_model_id: m.id, storage: FB.clean(f.storage) || null, price: num(f.price), postage: num(f.postage),
-        sell_channel: f.channel, faults: tickedParts(), board_fault: state.board, battery_health: batteryValue(), battery_na: !!f.batteryNa,
+        sell_channel: f.channel, faults: tickedParts(), board_fault: state.board, face_id_broken: state.faceId,
+        battery_health: batteryValue(), battery_na: !!f.batteryNa,
       };
       if (state.touched.sell && num(f.sellValue) > 0) body.sell_value = num(f.sellValue);
       if (state.touched.repair) body.repair_cost = num(f.repair);
@@ -425,6 +427,7 @@
         btn.title = locked ? `Battery health is under ${batteryBelow()}%: a new battery is needed` : "";
       }
       if (refs.boardChip) refs.boardChip.classList.toggle("on", state.board);
+      if (refs.faceChip) refs.faceChip.classList.toggle("on", state.faceId);
       if (refs.batteryNote) {
         const n = batteryValue();
         refs.batteryNote.className = "note" + (batteryBad() ? " bad" : "");
@@ -448,14 +451,17 @@
         refs.chips[part] = btn;
         return btn;
       });
-      refs.boardChip = h("button", { type: "button", class: "cbtn gamble", text: "Board / water / Face ID",
+      refs.faceChip = h("button", { type: "button", class: "cbtn faceid", text: "Face ID not working",
+        title: `Can't be repaired, so no repair cost: the phone just sells for ${cat.face_id_pct || 30}% less`,
+        onclick: () => { state.faceId = !state.faceId; refreshFaultUI(); } });
+      refs.boardChip = h("button", { type: "button", class: "cbtn gamble", text: "Water / no power / board",
         title: "These can't be priced, so the estimate is marked as a gamble",
         onclick: () => { state.board = !state.board; refreshFaultUI(); } });
       refs.batteryNote = h("div", { class: "note" });
       const naBox = h("input", { type: "checkbox", checked: state.f.batteryNa, onchange: (e) => { state.f.batteryNa = e.target.checked; refreshFaultUI(); } });
       const kidsOut = [
         h("div", { class: "sect-title", text: "Faults to replace (cracked = replace)" }),
-        h("div", { class: "chipset" }, chips, refs.boardChip),
+        h("div", { class: "chipset" }, chips, refs.faceChip, refs.boardChip),
         h("div", { class: "battery" },
           field("Battery health %", textInput("battery", { inputmode: "numeric", placeholder: "e.g. 87", after: refreshFaultUI })),
           h("label", { class: "check" }, naBox, "No reading")),
@@ -524,7 +530,11 @@
       }
       if (!state.touched.sell) { p.sellInput.value = est.sell_value.amount || ""; f.sellValue = p.sellInput.value; }
       if (!state.touched.repair) { p.repairInput.value = Number(est.repair.total) > 0 ? est.repair.total : ""; f.repair = p.repairInput.value; }
-      p.sellMini.textContent = est.sell_value.amount ? `Based on ${est.sell_value.label}` : "No price data for this model and storage.";
+      const sv = est.sell_value;
+      const cut = (a) => `${a.label} (−£${Math.abs(Number(a.amount)).toFixed(2)})`;
+      p.sellMini.textContent = !sv.amount ? "No sold-price data for this exact model, storage and Used condition."
+        : sv.source === "MANUAL" ? "Your figure, used exactly as typed."
+        : `Market £${sv.market} from ${sv.label}` + sv.adjustments.map((a) => " · " + cut(a)).join("");
       const sc = est.selling_costs;
       p.costs.textContent = sc ? "−" + money(Number(sc.total)) : "–";
       p.costsMini.textContent = sc ? `fees £${sc.fees} · postage £${sc.postage} · packaging £${sc.packaging}` : "";
@@ -653,7 +663,7 @@
         body.acquisition = f.acquisition; body.imei = FB.clean(f.imei) || null;
         // what the profit estimate was based on: the bot recomputes it and keeps it with the phone
         body.sell_channel = f.channel; body.faults = tickedParts(); body.board_fault = state.board;
-        body.battery_health = batteryValue(); body.battery_na = !!f.batteryNa;
+        body.battery_health = batteryValue(); body.battery_na = !!f.batteryNa; body.face_id_broken = state.faceId;
         if (state.touched.sell && num(f.sellValue) > 0) body.sell_value = num(f.sellValue);
         if (state.touched.repair) body.repair_cost = num(f.repair);
       }
@@ -717,6 +727,7 @@
     const hints = analysis.fault_hints || {};
     for (const part of hints.parts || []) if ((catalog.fault_parts || []).includes(part)) state.fault[part] = true;
     if (hints.battery_health) f.battery = String(hints.battery_health);
+    if (hints.face_id) state.faceId = true;
     if (hints.board_reason) {
       state.board = true;
       state.banners.push({ kind: "info", text: `The listing mentions ${hints.board_reason}. That can't be priced, so this is a gamble.` });

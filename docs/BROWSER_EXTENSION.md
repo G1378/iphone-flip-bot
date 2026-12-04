@@ -50,8 +50,7 @@ View them with `docker compose cp bot:/data/listing_photos/IP-000123 .`.
 
 ## Profit estimate (Phone tab)
 
-The panel shows what you'd make before you commit, using the **same rules as your buy page** (the code is shared, so a
-phone is worth the same on both screens):
+The panel shows what you'd make before you commit:
 
 ```
 profit = sell value - selling costs - what you pay (item + postage + fees) - repair cost
@@ -60,32 +59,58 @@ ROI    = profit / (what you pay + repair cost)
 
 | Part | Where it comes from |
 |---|---|
-| **Sell value** | Your `/pricing` data for that model and storage: the latest *working-phone* price (asking-price data is cut by your haircut). Falls back to a model-wide price, then the model's default price. Type your own to override it. |
-| **Selling costs** | Your eBay fee settings, plus postage out and packaging. **Sell on** picks the channel: only eBay charges you a fee; Vinted, Facebook and Other don't. Postage and packaging are deducted on every channel (deliberately cautious: it assumes you absorb them). Your choice is remembered. |
-| **Repair cost** | Each ticked part is priced from **what you actually paid for it on that exact model** (last 10 buys), then your defaults, then built-in placeholders, plus your contingency % and labour. You can type your own total. |
+| **Sell value** | The latest sold price in your `/pricing` data for that **exact model, that exact storage, in Used condition**, and nothing else: no model-wide price, no default price, never a "for parts" price. **10% is then taken off** as a safety margin. No data for that storage means no profit is shown (it asks you to fetch a price or type one). A figure you type yourself is used exactly as typed. |
+| **Face ID not working** | Its own button. It can't be repaired, so there's no repair cost: the sell value drops by a further **30%**. It's recorded on the phone as a known, accepted fault (status *won't fix*) so it never creates a repair job. |
+| **Selling costs** | **eBay's real UK phone fees** (business seller): **6.9%** final value fee on Mobile & Smart Phones (3% above £1,000) + **0.35%** regulatory operating fee + **40p** per order (30p up to £10), then your postage out and packaging. Private sellers pay no eBay fee. Vinted, Facebook and Other charge you no fee. Postage and packaging are deducted on every channel (cautious: it assumes you absorb them). |
+| **Repair cost** | Each ticked part is priced from **what you actually paid for it on that exact model** (last 10 buys), then your defaults, then built-in placeholders, plus contingency and labour. You can type your own total. |
 | **Verdict** | 🟢 Good (clears your minimum profit **and** minimum ROI) · 🟠 Thin · 🔴 Loss · 🟣 Gamble · grey = no sell value. |
 | **Pay up to** | The most you can pay all-in and still clear both minimums, with the item price to offer. |
 
+The box shows its working: `Market £300.00 from sold prices (12 sales, 14 Nov) · 10% safety margin (−£30.00) · 30% Face ID
+not working (−£81.00)`, and the selling costs itemised (`fees £14.10 · postage £2.98 · packaging £1.00`).
+
 **Faults.** Tick the parts that need replacing (Screen, Back Glass, Battery, Charging Port, cameras, speaker, housing,
 home button). They're pre-ticked from the listing text by the buy page's own fault scanner. A cracked screen or back glass
-is just a fault that needs replacing. Water damage, no power, Face ID and board faults **can't be priced**, so they make
-the estimate a *gamble* (the repair cost leaves them out).
+is just a fault that needs replacing. **Water / no power / board** faults can't be priced, so they make the estimate a
+*gamble* (the repair cost leaves them out). Face ID has its own button, above.
 
 **Battery health.** Enter the %. **Under 80% a new battery is added to the repair automatically**; 80% and above is
 fine. If there's no reading (often a non-genuine battery) tick **No reading**: it isn't assumed bad, but you're told.
 
-**Sell value missing?** If the bot has no price for that model and storage, **Add to watchlist & fetch price** asks eBay
-for one. This needs `EBAY_CLIENT_ID` / `EBAY_CLIENT_SECRET` (as for `/pricing`), and it puts the model on the same
-watchlist the buy page scans, so the bot will also start watching it for deals.
+**Sell value missing?** If the bot has no price for that exact model and storage, **Add to watchlist & fetch price**
+asks eBay for one (searching that storage, Used condition). This needs `EBAY_CLIENT_ID` / `EBAY_CLIENT_SECRET` (as for
+`/pricing`), and it puts the model on the same watchlist the buy page scans, so the bot will also start watching it for deals.
 
-**What's saved when you log it.** Ticked faults (and a battery under 80%) become **real faults on the phone**, so its
-repair steps are planned from day one. The battery reading is stored on the phone. The estimate (sell value, costs,
-repair, profit, ROI, the inputs) is kept with the listing and summarised in the phone's notes
-(`Estimate at purchase: …`), and shown in the Discord confirmation, so you can compare it with what you actually
-make. The phone's *purchase price* stays exactly what you paid: the repair cost is a preview, so it isn't counted twice
-when you later fit real parts.
+**What's saved when you log it.** Ticked faults (and a battery under 80%) become **real faults on the phone**; Face ID is
+saved as an accepted fault. The battery reading is stored on the phone. The estimate (market price, each adjustment,
+costs, repair, profit, ROI, the inputs) is kept with the listing and summarised in the phone's notes
+(`Estimate at purchase: …`) and the Discord confirmation, so you can compare it with what you actually make. The phone's
+*purchase price* stays exactly what you paid: the repair cost is a preview, so it isn't counted twice when you fit real parts.
+
+**Testing comes first.** A phone that hasn't been tested yet gets its **"Run the tests"** ticket even if the listing already
+named faults. It was bought remotely, so it can't be repaired until it arrives and is checked in, and the tests usually find
+more. The test ticket lists the faults already noted (so you don't log them twice) and any accepted ones like Face ID. Once
+testing is done, known faults turn into the repair as before.
 
 Parts and Donor tabs have no profit estimate.
+
+### Settings (`/config`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `sell_value_margin_pct` | `10` | Taken off the market sell value. `0` switches it off. |
+| `face_id_devaluation_pct` | `30` | How much less a phone with a dead Face ID sells for. |
+| `ebay_private_seller` | `false` | `true` if you sell as a private seller (no eBay fee). |
+| `ebay_phone_fee_pct` / `_threshold` / `_pct_above` | `6.9` / `1000` / `3` | eBay's phone final value fee. |
+| `ebay_regulatory_fee_pct` | `0.35` | Regulatory operating fee (business sellers). |
+| `ebay_per_order_fee_small` / `ebay_per_order_fee` | `0.30` / `0.40` | Per-order fee, orders ≤ £10 / over £10. |
+| `ebay_promoted_pct` | `0` | Promoted Listings rate, if you use it. |
+| `default_postage_cost` / `default_packaging_cost` | `2.98` / `1.00` | Your postage out and packaging (shared with the buy page). |
+| `min_profit_gbp` / `min_roi_pct` | `20` / `15` | Your minimums for the verdict and pay-up-to (shared with the buy page). |
+
+The eBay figures are eBay UK's published phone rates when this was written. eBay changes them, and your own fee statement
+is the authority, so check them against it and adjust the settings. **The buy page still uses its older flat
+`ebay_fee_pct_assumption` (12.8% + 30p, eBay's rate for "most categories"), so its numbers differ from the extension's.**
 
 ## Setup
 
@@ -222,7 +247,7 @@ logs either `Task engine ready: posting tickets to #…` or the exact reason it 
 - A part order line is for one exact model. A part that fits several models (e.g. an iPhone 11 / 12 battery) is
   logged for one; add the others afterwards with `/part-models`.
 - Prices are assumed to be in £. If a page shows another currency the panel warns you.
-- The sell value is only as good as your `/pricing` data. An estimate based on asking prices or a model's default price is labelled as such.
+- The sell value is only as good as your `/pricing` data. An estimate based on asking prices is labelled as such.
 - Chrome and Chromium browsers only (Manifest V3).
 
 ## For developers

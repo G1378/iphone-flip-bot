@@ -566,3 +566,68 @@ async def test_the_doctor_repair_clears_a_ticket_that_was_backed_off(world, acto
     broken["on"] = False                                    # whatever it was has been fixed
     await cog.repair()                                      # "Fix & post tickets now" retries immediately
     assert len(channel.live) == 1
+
+
+# ================================================================== testing comes before repair
+async def _tick_and_tasks(cog, scope):
+    await cog.engine_tick()
+    async with scope() as s:
+        return (await s.execute(select(Task).order_by(Task.id))).scalars().all()
+
+
+async def test_a_phone_bought_with_a_known_fault_is_still_sent_to_testing_first(world, actor_id, monkeypatch):
+    """The listing named a fault, so the phone has an open fault from day one. It used to jump straight to 'swap parts'
+    and skip 'Run the tests'. A phone bought remotely can't be repaired until it arrives and is checked in."""
+    cog, channel, scope = world
+    async with scope() as s:
+        await li.import_listing(s, await req(s, faults=["Screen"], acquisition="REPAIR"), actor_id)
+    tasks = await _tick_and_tasks(cog, scope)
+    assert len(tasks) == 1 and tasks[0].stage == "TEST"
+    assert "Run the tests" in channel.live[0].embed.title
+    assert "Already noted (from the listing):** Screen needs replacing" in channel.live[0].embed.description
+
+
+async def test_the_test_ticket_lists_accepted_faults_like_face_id(world, actor_id):
+    cog, channel, scope = world
+    async with scope() as s:
+        await li.import_listing(s, await req(s, faults=["Screen"], face_id_broken=True), actor_id)
+    tasks = await _tick_and_tasks(cog, scope)
+    assert [t.stage for t in tasks] == ["TEST"]
+    desc = channel.live[0].embed.description
+    assert "Already noted (from the listing):** Screen needs replacing" in desc
+    assert "Known and accepted (not repairable):** Face ID not working" in desc
+
+
+async def test_a_phone_with_only_face_id_gets_tests_then_never_a_repair(world, actor_id):
+    cog, channel, scope = world
+    async with scope() as s:
+        await li.import_listing(s, await req(s, face_id_broken=True), actor_id)
+    assert [t.stage for t in await _tick_and_tasks(cog, scope)] == ["TEST"]
+    async with scope() as s:
+        (await s.execute(select(__import__("app.models.inventory_models", fromlist=["Phone"]).Phone))).scalar_one().current_status = "TESTED"
+    stages = [t.stage for t in await _tick_and_tasks(cog, scope)]
+    assert "REPAIR" not in stages and stages[-1] == "PREP", "an accepted Face ID fault never creates a repair job"
+
+
+async def test_once_tested_the_known_fault_becomes_the_repair(world, actor_id):
+    cog, channel, scope = world
+    async with scope() as s:
+        await li.import_listing(s, await req(s, faults=["Screen"]), actor_id)
+    assert [t.stage for t in await _tick_and_tasks(cog, scope)] == ["TEST"]
+    from app.models.inventory_models import Phone
+    async with scope() as s:
+        (await s.execute(select(Phone))).scalar_one().current_status = "TESTED"
+    tasks = await _tick_and_tasks(cog, scope)
+    assert [(t.stage, t.status) for t in tasks][-1][0] == "REPAIR"
+
+
+async def test_phones_already_in_the_repair_pipeline_are_not_sent_back_to_testing(world, actor_id):
+    cog, channel, scope = world
+    async with scope() as s:
+        await li.import_listing(s, await req(s, faults=["Screen"]), actor_id)
+    await cog.engine_tick()
+    from app.models.inventory_models import Phone
+    async with scope() as s:
+        (await s.execute(select(Phone))).scalar_one().current_status = "REPAIR_REQUIRED"
+    tasks = await _tick_and_tasks(cog, scope)
+    assert tasks[-1].stage == "REPAIR"

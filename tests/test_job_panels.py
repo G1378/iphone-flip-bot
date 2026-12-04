@@ -172,6 +172,7 @@ async def test_logging_a_fault_with_a_part_puts_it_on_the_panel(session, actor_i
 
 async def test_plan_button_only_when_faults_exist_but_no_repair(session, actor_id):
     phone = await _buy(session, actor_id)
+    phone.current_status = "TESTED"     # an untested phone is tested before it's repaired, so plan the repair after testing
     await phones_service.add_fault(session, phone, "Dead pixel", actor_id)   # no part, no repair yet
     panel = await _panel(session, phone)
     assert "plan" in _acts(panel)

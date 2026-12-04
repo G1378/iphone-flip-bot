@@ -116,6 +116,12 @@ class FaultScan:
         return bool(self.parts or self.board_reason)
 
 
+def board_reasons(text: str) -> list[str]:
+    """Every can't-be-priced problem the text names (water damage, won't power on, Face ID ...), in a fixed order."""
+    low = _clean(text)
+    return [reason for rx, reason in _BOARD if rx.search(low)]
+
+
 def scan_faults(text: str) -> FaultScan:
     """Which parts does this listing say need replacing? Pure text, no DB."""
     low = _clean(text)

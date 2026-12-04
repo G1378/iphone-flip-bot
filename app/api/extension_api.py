@@ -193,7 +193,7 @@ class ExtensionApi:
                 if not created:
                     raise ListingImportError("eBay didn't return any prices for that model and storage. Type a sell value instead.")
                 self._price_refreshed[key] = time.monotonic()
-            rv = await pricing.resale_value(session, model.id, storage)
+            rv = await pricing.resale_value(session, model.id, storage, strict=True)
         return web.json_response({"ok": True, "amount": listing_estimate.money(rv.amount), "source": rv.source})
 
     async def import_listing(self, request: web.Request) -> web.Response:

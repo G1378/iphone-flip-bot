@@ -1,10 +1,11 @@
 """The browser extension's profit estimate: sell value, selling costs, repair (faults + the 80% battery rule),
 profit / ROI / pay-up-to, how it's saved with the purchase, and the two endpoints behind the panel.
 
-Hand-worked numbers used throughout (default settings: eBay fee 12.8% + 30p, postage out £2.98, packaging £1.00,
-min profit £20, min ROI 15%, repair contingency 10%, built-in part costs screen £55 / battery £20):
-  sell value £300 on eBay -> fees 38.70 -> selling costs 38.70 + 2.98 + 1.00 = 42.68
-  buy £200 + £4.69 postage -> paid 204.69 -> profit 300 - 42.68 - 204.69 = 52.63, ROI 52.63 / 204.69 = 25.7%
+Hand-worked numbers used throughout (default settings): market price £300 -> less the 10% safety margin = sell value £270.
+  eBay UK phone fees on £270: 6.9% = 18.63, regulatory 0.35% = 0.945, per-order 0.40 -> 19.98 (half-up)
+  selling costs 19.98 + postage 2.98 + packaging 1.00 = 23.96
+  buy £200 + £4.69 postage -> paid 204.69 -> profit 270 - 23.96 - 204.69 = 41.35, ROI 41.35 / 204.69 = 20.2%
+(Min profit £20, min ROI 15%, repair contingency 10%, built-in part costs screen £55 / battery £20.)
 """
 from __future__ import annotations
 
@@ -51,34 +52,37 @@ def er(mid, **over) -> le.EstimateRequest:
 async def test_profit_and_roi_with_sold_price_data(session):
     mid = await observe(session)
     e = await le.estimate(session, er(mid))
-    assert e["sell_value"]["amount"] == "300.00" and e["sell_value"]["source"] == "SOLD"
-    assert "12 sales" in e["sell_value"]["label"] and "14 Nov" in e["sell_value"]["label"] and not e["sell_value"]["needs_price"]
-    assert e["selling_costs"] == {"channel": "ebay", "fees": "38.70", "postage": "2.98", "packaging": "1.00", "total": "42.68"}
+    sv = e["sell_value"]
+    assert (sv["market"], sv["amount"], sv["source"]) == ("300.00", "270.00", "SOLD")
+    assert sv["adjustments"] == [{"label": "10% safety margin", "pct": "10", "amount": "-30.00"}]
+    assert "12 sales" in sv["label"] and "14 Nov" in sv["label"] and not sv["needs_price"]
+    assert e["selling_costs"] == {"channel": "ebay", "fees": "19.98", "fee_note": "6.9% + 0.35% + 40p per order",
+                                  "postage": "2.98", "packaging": "1.00", "total": "23.96"}
     assert e["cost"] == {"item": "200.00", "postage": "4.69", "total_paid": "204.69"}
-    assert (e["profit"], e["roi_pct"], e["repair"]["total"], e["verdict"]) == ("52.63", "25.7", "0.00", "good")
+    assert (e["profit"], e["roi_pct"], e["repair"]["total"], e["verdict"]) == ("41.35", "20.2", "0.00", "good")
 
 
-async def test_it_gives_the_same_selling_costs_as_the_buy_page(session):
-    """One definition of 'what selling costs': the buy page's recommendation and the extension must agree."""
+async def test_the_buy_page_still_uses_its_flat_fee_and_the_extension_uses_ebays_real_phone_fees(session):
+    """The buy page's recommendation is unchanged (flat 12.8% + 30p). The extension uses the real phone schedule."""
+    legacy = await pricing.sale_cost_breakdown(session, D("300"))
+    assert (legacy.fees, legacy.total) == (D("38.70"), D("42.68"))
+    real = await pricing.sale_cost_breakdown(session, D("300"), "ebay", fee_model="phone")
+    assert (real.fees, real.total) == (D("22.15"), D("26.13"))          # 20.70 + 1.05 + 0.40, + 2.98 + 1.00
     mid = await observe(session)
     entry = PriceWatchlistEntry(phone_model_id=mid, storage="128GB", active=True)
     entry.phone_model = await session.get(PhoneModelConfig, mid)
     rec = await pricing.compute_recommendation(session, entry)
-    e = await le.estimate(session, er(mid))
-    assert rec.resale_price == D(e["sell_value"]["amount"]) and rec.sale_costs == D(e["selling_costs"]["total"])
-    # ...and its "max you could pay" (resale - costs - min profit) is the profit-based half of pay-up-to
-    assert rec.recommended_buy_used == D("237.32")
-    assert D(e["pay_up_to"]["total"]) <= rec.recommended_buy_used
+    assert (rec.resale_price, rec.sale_costs, rec.recommended_buy_used) == (D("300.00"), D("42.68"), D("237.32"))
 
 
 async def test_pay_up_to_clears_both_your_minimum_profit_and_your_minimum_roi(session):
     mid = await observe(session)
     e = await le.estimate(session, er(mid))
-    assert e["pay_up_to"] == {"total": "223.75", "item": "219.06"}      # ROI is the tighter limit here (237.32 by profit)
-    at_limit = await le.estimate(session, er(mid, price=D("219.06")))
-    assert D(at_limit["profit"]) >= 20 and D(at_limit["roi_pct"]) >= D("15")
-    over = await le.estimate(session, er(mid, price=D("219.08")))          # ROI 14.994%: displays as 15.0 but isn't 15
-    assert over["verdict"] == "thin" and at_limit["verdict"] == "good", "a couple of pence over breaks the ROI floor"
+    assert e["pay_up_to"] == {"total": "213.94", "item": "209.25"}      # ROI is the tighter limit here (226.04 by profit)
+    at_limit = await le.estimate(session, er(mid, price=D("209.25")))   # ROI 15.004%, profit 32.10
+    assert (at_limit["profit"], at_limit["verdict"]) == ("32.10", "good")
+    over = await le.estimate(session, er(mid, price=D("209.27")))       # ROI 14.993%: displays as 15.0 but isn't 15
+    assert over["verdict"] == "thin" and over["roi_pct"] == "15.0", "a couple of pence over breaks the ROI floor"
 
 
 @pytest.mark.parametrize("sell,repair_faults,battery,postage", [
@@ -99,42 +103,66 @@ async def test_pay_up_to_is_exactly_the_edge_of_acceptable(session, sell, repair
 
 
 # ================================================================== where the sell value comes from
-async def test_asking_prices_are_cut_by_your_haircut_and_flagged(session):
+async def test_asking_prices_are_cut_by_your_haircut_then_the_margin_and_flagged(session):
     mid = await observe(session, median="320", source=PriceDataSource.ACTIVE_LISTING_ESTIMATE)
     await config_service.set_setting(session, "asking_price_haircut_pct", "10")
     e = await le.estimate(session, er(mid))
-    assert e["sell_value"]["amount"] == "288.00" and e["sell_value"]["source"] == "ASKING"
+    assert (e["sell_value"]["market"], e["sell_value"]["amount"], e["sell_value"]["source"]) == ("288.00", "259.20", "ASKING")
     assert "10% off" in e["sell_value"]["label"] and any("asking prices" in n for n in e["notes"])
 
 
-async def test_a_model_wide_price_is_used_when_there_is_none_for_that_storage(session):
-    mid = await observe(session, storage=None, median="280")
+async def test_a_different_storage_is_never_priced_from_another_storages_data(session):
+    """Prices are storage-specific: a 128GB's price says nothing about a 512GB."""
+    mid = await observe(session, storage="128GB", median="300")
+    other = await le.estimate(session, er(mid, storage="512GB"))
+    assert other["sell_value"]["source"] == "NONE" and other["sell_value"]["amount"] is None and other["profit"] is None
+    assert any("No sold-price data for iPhone 13 512GB in Used condition" in n for n in other["notes"])
+    assert (await le.estimate(session, er(mid, storage="128GB")))["sell_value"]["source"] == "SOLD"
+
+
+async def test_a_model_wide_price_is_not_used_for_a_specific_storage(session):
+    mid = await observe(session, storage=None, median="280")            # tracked without splitting by storage
     e = await le.estimate(session, er(mid, storage="256GB"))
-    assert e["sell_value"]["amount"] == "280.00" and e["sell_value"]["source"] == "SOLD"
+    assert e["sell_value"]["source"] == "NONE"
+    assert (await pricing.resale_value(session, mid, "256GB")).amount == D("280.00"), "the buy page's own lookup is unchanged"
+    assert (await pricing.resale_value(session, mid, "256GB", strict=True)).source == "NONE"
 
 
-async def test_the_models_default_price_is_the_fallback_and_asks_for_a_real_one(session):
+async def test_only_used_condition_prices_count_never_faulty_ones(session):
+    mid = await observe(session, median="150", bucket=PriceConditionBucket.FAULTY)      # "for parts / not working" prices
+    e = await le.estimate(session, er(mid))
+    assert e["sell_value"]["source"] == "NONE"
+
+
+async def test_no_storage_entered_says_prices_are_storage_specific(session):
+    mid = await observe(session)
+    e = await le.estimate(session, er(mid, storage=None))
+    assert e["sell_value"]["source"] == "NONE" and any("Enter the storage" in n for n in e["notes"])
+
+
+async def test_the_models_default_price_is_no_longer_a_fallback(session):
     mid = await model_id(session, "iPhone 13")
     (await session.get(PhoneModelConfig, mid)).default_sale_price = D("270")
     await session.flush()
     e = await le.estimate(session, er(mid))
-    assert (e["sell_value"]["amount"], e["sell_value"]["source"], e["sell_value"]["needs_price"]) == ("270.00", "MODEL_DEFAULT", True)
-    assert any("default price" in n for n in e["notes"])
+    assert (e["sell_value"]["amount"], e["sell_value"]["source"], e["sell_value"]["needs_price"]) == (None, "NONE", True)
+    assert (await pricing.resale_value(session, mid, "128GB")).source == "MODEL_DEFAULT", "the buy page still uses it"
 
 
 async def test_no_price_data_means_no_profit_not_a_made_up_one(session):
     e = await le.estimate(session, er(await model_id(session, "iPhone 13")))
     assert (e["sell_value"]["amount"], e["sell_value"]["needs_price"], e["profit"], e["roi_pct"], e["pay_up_to"], e["verdict"]) \
         == (None, True, None, None, None, "unknown")
-    assert e["selling_costs"] is None and any("No sell value" in n for n in e["notes"])
+    assert e["selling_costs"] is None and any("Fetch a price or type your own" in n for n in e["notes"])
 
 
-async def test_your_own_sell_value_beats_the_data(session):
+async def test_your_own_sell_value_beats_the_data_and_is_not_adjusted(session):
     mid = await observe(session, median="300")
     e = await le.estimate(session, er(mid, sell_value=D("350")))
-    assert (e["sell_value"]["source"], e["sell_value"]["label"], e["sell_value"]["amount"]) == ("MANUAL", "your figure", "350.00")
-    assert e["selling_costs"]["fees"] == "45.10" and e["selling_costs"]["total"] == "49.08"     # 350 x 12.8% + 30p, + 2.98 + 1.00
-    assert e["profit"] == "96.23"                                                               # 350 - 49.08 - 204.69
+    sv = e["sell_value"]
+    assert (sv["source"], sv["label"], sv["amount"], sv["market"], sv["adjustments"]) == ("MANUAL", "your figure", "350.00", "350.00", [])
+    assert e["selling_costs"]["fees"] == "25.78" and e["selling_costs"]["total"] == "29.76"     # 24.15 + 1.225 + 0.40
+    assert e["profit"] == "115.55"                                                               # 350 - 29.76 - 204.69
 
 
 async def test_the_other_models_price_is_never_borrowed(session):
@@ -150,16 +178,18 @@ async def test_only_ebay_charges_you_a_seller_fee(session):
     for channel in ("vinted", "facebook", "other"):
         e = await le.estimate(session, er(mid, sell_channel=channel))
         assert e["selling_costs"]["fees"] == "0.00" and e["selling_costs"]["total"] == "3.98"
-        assert D(e["profit"]) == D(ebay["profit"]) + D("38.70")
+        assert D(e["profit"]) == D(ebay["profit"]) + D(ebay["selling_costs"]["fees"]) == D("61.33")
 
 
 async def test_your_ebay_fee_settings_are_used(session):
     mid = await observe(session)
-    await config_service.set_setting(session, "ebay_fee_pct_assumption", "10")
-    await config_service.set_setting(session, "ebay_fixed_fee_assumption", "0.50")
-    await config_service.set_setting(session, "default_postage_cost", "4")
+    for key, value in (("ebay_phone_fee_pct", "9.9"), ("ebay_regulatory_fee_pct", "0"), ("ebay_per_order_fee", "0.50"),
+                       ("default_postage_cost", "4")):
+        await config_service.set_setting(session, key, value)
     e = await le.estimate(session, er(mid))
-    assert e["selling_costs"] == {"channel": "ebay", "fees": "30.50", "postage": "4.00", "packaging": "1.00", "total": "35.50"}
+    # 270 x 9.9% = 26.73 + 0.50 per order
+    assert e["selling_costs"] == {"channel": "ebay", "fees": "27.23", "fee_note": "9.9% + 50p per order", "postage": "4.00",
+                                  "packaging": "1.00", "total": "32.23"}
 
 
 # ================================================================== faults and repair cost
@@ -169,7 +199,7 @@ async def test_a_cracked_screen_is_a_screen_to_replace(session):
     assert e["repair"]["parts"] == ["Screen"]
     assert (e["repair"]["total"], e["repair"]["contingency"]) == ("60.50", "5.50")      # £55 + 10% contingency
     assert e["repair"]["lines"] == [{"part": "Screen", "cost": "55.00", "why": "default"}]
-    assert e["profit"] == "46.82" and "screen £55 (default)" in e["repair"]["basis"]
+    assert e["profit"] == "35.54" and "screen £55 (default)" in e["repair"]["basis"]       # 270 - 23.96 - 150 - 60.50
 
 
 async def test_several_faults_add_up_with_one_contingency(session):
@@ -227,7 +257,7 @@ async def test_you_can_override_the_repair_cost(session):
     mid = await observe(session)
     e = await le.estimate(session, er(mid, price=D("150"), postage=D("0"), faults=["Screen"], repair_cost=D("30")))
     assert (e["repair"]["total"], e["repair"]["overridden"], e["repair"]["basis"], e["repair"]["lines"]) == ("30.00", True, "entered by you", [])
-    assert e["profit"] == "77.32"
+    assert e["profit"] == "66.04"
     zero = await le.estimate(session, er(mid, faults=["Screen"], repair_cost=D("0")))
     assert zero["repair"]["total"] == "0.00", "£0 is an answer (a free part), not 'use the estimate'"
 
@@ -235,13 +265,13 @@ async def test_you_can_override_the_repair_cost(session):
 # ================================================================== the verdict
 async def test_verdicts(session):
     mid = await observe(session)
-    # paid £200: profit 57.32, ROI 28.7% | paid £232: profit 25.32 but ROI only 10.9% | paid £270: profit -12.68
-    cases = {"good": "200", "thin": "232", "loss": "270"}
+    # sell value 270, selling costs 23.96. Paid £200: profit 46.04, ROI 23.0% | £216: profit 30.04 but ROI 13.9% | £250: -3.96
+    cases = {"good": "200", "thin": "216", "loss": "250"}
     for verdict, price in cases.items():
         e = await le.estimate(session, er(mid, price=D(price), postage=D("0")))
         assert e["verdict"] == verdict, (verdict, e["profit"], e["roi_pct"])
-    thin_by_profit = await le.estimate(session, er(mid, price=D("240"), postage=D("0")))      # profit 17.32: positive but under £20
-    assert thin_by_profit["verdict"] == "thin" and D(thin_by_profit["profit"]) == D("17.32")
+    thin_by_profit = await le.estimate(session, er(mid, price=D("235"), postage=D("0")))      # profit 11.04: positive but under £20
+    assert thin_by_profit["verdict"] == "thin" and D(thin_by_profit["profit"]) == D("11.04")
     assert (await le.estimate(session, er(mid, price=D("250"), postage=D("20"), faults=["Screen"])))["verdict"] == "loss"
 
 
@@ -264,8 +294,8 @@ async def test_a_suspiciously_cheap_phone_is_flagged(session):
 # ================================================================== reading the listing text
 def test_fault_hints_read_the_listing_like_the_buy_page_does():
     h = le.fault_hints("iPhone 11 128GB cracked screen\nbattery health 74%")
-    assert h["parts"] == ["Screen", "Battery"] and h["battery_health"] == 74 and h["board_reason"] is None
-    assert le.fault_hints("great phone, no cracks, battery health 91%") == {"parts": [], "board_reason": None, "battery_health": 91}
+    assert h["parts"] == ["Screen", "Battery"] and h["battery_health"] == 74 and h["board_reason"] is None and h["face_id"] is False
+    assert le.fault_hints("great phone, no cracks, battery health 91%") == {"parts": [], "board_reason": None, "face_id": False, "battery_health": 91}
     assert le.fault_hints("iPhone 12 water damaged")["board_reason"]
     assert le.fault_hints("")["parts"] == []
     assert le.fault_hints("iPhone 13 cracked")["parts"] == ["Screen"]
@@ -328,19 +358,20 @@ async def test_a_board_fault_is_logged_without_a_part_type(session, actor_id):
     r = await li.import_listing(session, await req(session, board_fault=True, faults=["Screen"]), actor_id)
     faults = await faults_of(session, await phone_of(session, r))
     assert [f.required_part_type_id is None for f in faults] == [False, True]
-    assert faults[1].description == le.BOARD_FAULT_LABEL and r.faults_logged == ["Screen", "Board / water / Face ID"]
+    assert faults[1].description == le.BOARD_FAULT_LABEL and r.faults_logged == ["Screen", "Water / no power / board"]
 
 
 async def test_the_estimate_is_saved_with_the_purchase_and_noted_on_the_phone(session, actor_id):
     await observe(session, model="iPhone 13 Pro", storage="256GB", median="500")
     r = await li.import_listing(session, await req(session, price=D("300"), postage=D("5"), faults=["Screen"], sell_channel="vinted"), actor_id)
     phone = await phone_of(session, r)
-    assert "Estimate at purchase: sells for £500.00, based on sold prices (12 sales, 14 Nov); repair £60.50; profit +£130.52" in phone.notes
+    assert ("Estimate at purchase: sells for £450.00, based on sold prices (12 sales, 14 Nov), less 10% safety margin; "
+            "repair £60.50; profit +£80.52") in phone.notes
     from app.models.import_models import ListingImport
     row = (await session.execute(select(ListingImport))).scalar_one()
     est = row.snapshot["estimate"]
-    assert est["inputs"] == {"channel": "vinted", "faults": ["Screen"], "board_fault": False, "battery_health": None}
-    assert est["profit"] == r.estimate["profit"] == "130.52"          # 500 - 3.98 (Vinted: no fee) - 305 - 60.50
+    assert est["inputs"] == {"channel": "vinted", "faults": ["Screen"], "board_fault": False, "face_id_broken": False, "battery_health": None}
+    assert est["profit"] == r.estimate["profit"] == "80.52"           # 450 - 3.98 (Vinted: no fee) - 305 - 60.50
     assert est["selling_costs"]["channel"] == "vinted" and est["repair"]["parts"] == ["Screen"]
 
 
@@ -423,9 +454,10 @@ async def test_the_estimate_endpoint_refuses_bad_input_readably(eb_client, sessi
 async def test_analyse_and_catalog_carry_what_the_panel_needs(eb_client):
     a = await (await eb_client.post("/ext/v1/analyse", headers=AUTH, json={"url": VINTED, "title": "iPhone 13 Pro 256GB cracked screen",
                                                                             "description": "Battery health 74%"})).json()
-    assert a["fault_hints"] == {"parts": ["Screen", "Battery"], "board_reason": None, "battery_health": 74}
+    assert a["fault_hints"] == {"parts": ["Screen", "Battery"], "board_reason": None, "face_id": False, "battery_health": 74}
     c = await (await eb_client.get("/ext/v1/catalog", headers=AUTH)).json()
     assert c["fault_parts"][:3] == ["Screen", "Back Glass", "Battery"] and c["battery_below"] == 80
+    assert (c["face_id_pct"], c["sell_margin_pct"]) == ("30", "10")
     assert [x["id"] for x in c["sell_channels"]] == ["ebay", "vinted", "facebook", "other"]
 
 
@@ -437,7 +469,7 @@ async def test_fetch_price_adds_the_model_to_the_watchlist_and_returns_the_price
     entry = (await session.execute(select(PriceWatchlistEntry).execution_options(populate_existing=True))).scalar_one()
     assert (entry.phone_model_id, entry.storage, entry.active) == (mid, "128GB", True)
     e = await (await eb_client.post("/ext/v1/estimate", headers=AUTH, json={"phone_model_id": mid, "storage": "128GB", "price": 200})).json()
-    assert e["sell_value"]["amount"] == "305.00" and e["sell_value"]["source"] == "SOLD"
+    assert (e["sell_value"]["market"], e["sell_value"]["amount"], e["sell_value"]["source"]) == ("305.00", "274.50", "SOLD")
 
 
 async def test_fetching_twice_in_a_minute_asks_ebay_once(eb_client, session):
@@ -500,3 +532,124 @@ async def test_a_loss_reads_as_a_loss_in_the_note_and_in_discord(session, actor_
     assert "profit -£" in phone.notes and "£-" not in phone.notes
     card = import_embed(r).to_dict()
     assert any(f["name"] == "Est. profit" and f["value"].startswith("🔴 -£") for f in card["fields"])
+
+
+# ================================================================== eBay's real phone fees
+async def test_ebay_uk_phone_fees_at_typical_prices(session):
+    """Business seller, Mobile & Smart Phones: 6.9% (3% above £1,000) + 0.35% regulatory + 30p / 40p per order."""
+    # (fees, effective % before the per-order fee): 6.9% + 0.35% = 7.25% up to £1,000; £1,500 = (69 + 15 + 5.25) / 1500 = 5.95%
+    cases = {"300": ("22.15", "7.25"), "270": ("19.98", "7.25"), "8": ("0.88", "7.25"), "1500": ("89.65", "5.95")}
+    for total, (fees, effective) in cases.items():
+        got, eff, per_order, note = await pricing.ebay_phone_fees(session, D(total))
+        assert (str(got), str(eff)) == (fees, effective), total
+    assert (await pricing.ebay_phone_fees(session, D("300")))[3] == "6.9% + 0.35% + 40p per order"
+    assert (await pricing.ebay_phone_fees(session, D("8")))[2] == D("0.30")
+    assert (await pricing.ebay_phone_fees(session, D("10")))[2] == D("0.30") and (await pricing.ebay_phone_fees(session, D("10.01")))[2] == D("0.40")
+
+
+async def test_the_old_default_overstated_phone_fees_by_about_70_percent(session):
+    legacy, real = await pricing.sale_cost_breakdown(session, D("300")), await pricing.sale_cost_breakdown(session, D("300"), "ebay", fee_model="phone")
+    assert legacy.fees == D("38.70") and real.fees == D("22.15")
+
+
+async def test_a_private_seller_pays_no_ebay_fee(session):
+    mid = await observe(session)
+    await config_service.set_setting(session, "ebay_private_seller", "true")
+    e = await le.estimate(session, er(mid))
+    assert e["selling_costs"]["fees"] == "0.00" and "private seller" in e["selling_costs"]["fee_note"]
+    assert e["selling_costs"]["total"] == "3.98" and e["profit"] == "61.33"
+    await config_service.set_setting(session, "ebay_private_seller", "false")
+    assert (await le.estimate(session, er(mid)))["selling_costs"]["fees"] == "19.98"
+
+
+async def test_promoted_listings_and_a_changed_fee_schedule_are_just_settings(session):
+    await config_service.set_setting(session, "ebay_promoted_pct", "5")
+    fees, _, _, note = await pricing.ebay_phone_fees(session, D("300"))
+    assert fees == D("37.15") and note == "6.9% + 0.35% + 5% promoted + 40p per order"
+    await config_service.set_setting(session, "ebay_phone_fee_pct", "9.9")
+    assert (await pricing.ebay_phone_fees(session, D("300")))[0] == D("46.15")
+
+
+# ================================================================== the safety margin
+async def test_the_safety_margin_is_a_setting_and_can_be_switched_off(session):
+    mid = await observe(session)
+    await config_service.set_setting(session, "sell_value_margin_pct", "20")
+    e = await le.estimate(session, er(mid))
+    assert (e["sell_value"]["amount"], e["sell_value"]["adjustments"]) == ("240.00", [{"label": "20% safety margin", "pct": "20", "amount": "-60.00"}])
+    await config_service.set_setting(session, "sell_value_margin_pct", "0")
+    e = await le.estimate(session, er(mid))
+    assert (e["sell_value"]["amount"], e["sell_value"]["adjustments"]) == ("300.00", [])
+
+
+def test_numbers_print_the_way_people_write_them():
+    assert [le.num(D(x)) for x in ("10", "30", "0.35", "6.9", "100", "15.00")] == ["10", "30", "0.35", "6.9", "100", "15"]
+
+
+# ================================================================== Face ID: can't be repaired, devalues the phone 30%
+async def test_face_id_not_working_cuts_the_sell_value_by_30_percent(session):
+    mid = await observe(session)
+    e = await le.estimate(session, er(mid, face_id_broken=True))
+    sv = e["sell_value"]
+    assert (sv["market"], sv["amount"]) == ("300.00", "189.00")                       # 300 - 10% = 270, then - 30% = 189
+    assert [(a["label"], a["amount"]) for a in sv["adjustments"]] == [("10% safety margin", "-30.00"), ("30% Face ID not working", "-81.00")]
+    assert e["selling_costs"]["fees"] == "14.10" and e["profit"] == "-33.77"            # 189 - 18.08 - 204.69
+    assert e["verdict"] == "loss" and any("Face ID can't be repaired" in n and "30%" in n for n in e["notes"])
+
+
+async def test_face_id_is_priced_not_a_repair_and_not_a_gamble(session):
+    mid = await observe(session)
+    e = await le.estimate(session, er(mid, face_id_broken=True, price=D("100"), postage=D("0")))
+    assert e["repair"]["parts"] == [] and e["repair"]["total"] == "0.00", "nothing to repair"
+    assert e["verdict"] != "gamble" and D(e["profit"]) > 0
+
+
+async def test_the_face_id_percentage_is_a_setting(session):
+    mid = await observe(session)
+    await config_service.set_setting(session, "face_id_devaluation_pct", "20")
+    sv = (await le.estimate(session, er(mid, face_id_broken=True)))["sell_value"]
+    assert sv["amount"] == "216.00" and sv["adjustments"][1]["label"] == "20% Face ID not working"
+
+
+async def test_your_own_sell_value_is_not_cut_again_for_face_id(session):
+    mid = await observe(session)
+    e = await le.estimate(session, er(mid, face_id_broken=True, sell_value=D("200")))
+    assert e["sell_value"]["amount"] == "200.00" and e["sell_value"]["adjustments"] == []
+    assert any("exactly as typed" in n for n in e["notes"])
+
+
+def test_face_id_is_read_from_the_listing_separately_from_a_gamble():
+    assert le.fault_hints("iPhone 13 128GB, Face ID not working") == {"parts": [], "board_reason": None, "face_id": True, "battery_health": None}
+    both = le.fault_hints("water damaged and the face id is broken")
+    assert both["face_id"] is True and both["board_reason"] is not None and "Face ID" not in both["board_reason"]
+    assert le.fault_hints("only water damage")["face_id"] is False
+    assert le.fault_hints("Face ID works perfectly, no faults")["face_id"] is False
+
+
+async def test_face_id_is_recorded_as_a_known_accepted_fault_that_needs_no_repair(session, actor_id):
+    await observe(session, model="iPhone 13 Pro", storage="256GB", median="500")
+    r = await li.import_listing(session, await req(session, face_id_broken=True), actor_id)
+    phone = await phone_of(session, r)
+    faults = await faults_of(session, phone)
+    assert len(faults) == 1 and faults[0].description == le.FACE_ID_LABEL
+    assert (faults[0].status.value, faults[0].required_part_type_id, faults[0].resolved_at is not None) == ("WONT_FIX", None, True)
+    assert not [f for f in faults if f.status.value == "OPEN"], "nothing for the repair planner to wait on"
+    assert r.faults_logged == ["Face ID (not repairable)"]
+    assert "less 10% safety margin, less 30% Face ID not working" in phone.notes
+    assert r.estimate["sell_value"]["adjustments"][1]["pct"] == "30"
+    from app.models.import_models import ListingImport
+    assert (await session.execute(select(ListingImport))).scalar_one().snapshot["estimate"]["inputs"]["face_id_broken"] is True
+
+
+async def test_face_id_plus_a_repairable_fault_logs_both_correctly(session, actor_id):
+    r = await li.import_listing(session, await req(session, face_id_broken=True, faults=["Screen"]), actor_id)
+    faults = await faults_of(session, await phone_of(session, r))
+    assert sorted((f.status.value, f.description.split(" ")[0]) for f in faults) == [("OPEN", "Screen"), ("WONT_FIX", "Face")]
+
+
+async def test_the_estimate_endpoint_takes_face_id(eb_client, session):
+    mid = await observe(session)
+    await session.commit()
+    base = {"phone_model_id": mid, "storage": "128GB", "price": 200, "postage": 4.69}
+    plain = await (await eb_client.post("/ext/v1/estimate", headers=AUTH, json=base)).json()
+    broken = await (await eb_client.post("/ext/v1/estimate", headers=AUTH, json={**base, "face_id_broken": True})).json()
+    assert plain["sell_value"]["amount"] == "270.00" and broken["sell_value"]["amount"] == "189.00"

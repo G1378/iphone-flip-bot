@@ -232,20 +232,64 @@ class SaleCosts:
     packaging: Decimal
     fee_pct: Decimal
     fee_fixed: Decimal
+    fee_note: str = ""          # how the fee was worked out, for display ("6.9% + 0.35% + 40p per order")
 
     @property
     def total(self) -> Decimal:
         return (self.fees + self.postage + self.packaging).quantize(TWO_DP, rounding=ROUND_HALF_UP)
 
 
-async def sale_cost_breakdown(session: AsyncSession, resale: Decimal, channel: str = "ebay") -> SaleCosts:
-    """The single definition of "what selling costs", used by the buy page's recommendation and by the browser
-    extension's profit estimate. Only eBay charges the seller a fee (your eBay fee settings); Vinted and Facebook
-    don't. Postage and packaging use your defaults on every channel (deliberately cautious: it assumes you absorb them)."""
-    fee_pct = await config_service.get_setting_decimal(session, "ebay_fee_pct_assumption", Decimal("12.8"))
-    fee_fixed = await config_service.get_setting_decimal(session, "ebay_fixed_fee_assumption", Decimal("0.30"))
+def _pct(x: Decimal) -> str:
+    return format(x.normalize(), "f")
+
+
+async def ebay_phone_fees(session: AsyncSession, total: Decimal) -> tuple[Decimal, Decimal, Decimal, str]:
+    """What eBay UK charges for selling a phone for `total` (the buyer's total: item + any postage charged).
+    -> (fees, effective %, per-order fee, explanation).
+
+    Business sellers: the Mobile & Smart Phones final value fee (6.9% up to GBP 1,000, 3% above), the regulatory operating
+    fee (0.35%) and the per-order fee (30p up to GBP 10, 40p above), plus Promoted Listings if you use them.
+    Private sellers pay no selling fee at all. Every number is a /config setting, so a fee change is a settings edit."""
+    get = config_service.get_setting_decimal
+    private = ((await config_service.get_setting(session, "ebay_private_seller", "false")) or "false").strip().lower()
+    if private in ("true", "1", "yes", "y"):
+        return Decimal("0.00"), Decimal("0"), Decimal("0"), "private seller: eBay charges no selling fee"
+    pct = await get(session, "ebay_phone_fee_pct", Decimal("6.9"))
+    threshold = await get(session, "ebay_phone_fee_threshold", Decimal("1000"))
+    pct_above = await get(session, "ebay_phone_fee_pct_above", Decimal("3"))
+    regulatory = await get(session, "ebay_regulatory_fee_pct", Decimal("0.35"))
+    promoted = await get(session, "ebay_promoted_pct", Decimal("0"))
+    small = await get(session, "ebay_per_order_fee_small", Decimal("0.30"))
+    large = await get(session, "ebay_per_order_fee", Decimal("0.40"))
+    hundred = Decimal("100")
+    variable = min(total, threshold) * pct / hundred + max(Decimal("0"), total - threshold) * pct_above / hundred
+    extras = total * (regulatory + promoted) / hundred
+    per_order = small if total <= Decimal("10") else large
+    fees = (variable + extras + per_order).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+    effective = ((variable + extras) / total * hundred).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if total > 0 else Decimal("0")
+    parts = [f"{_pct(pct)}%"]
+    if regulatory:
+        parts.append(f"{_pct(regulatory)}%")
+    if promoted:
+        parts.append(f"{_pct(promoted)}% promoted")
+    note = " + ".join(parts) + f" + {(per_order * hundred).normalize():f}p per order"
+    return fees, effective, per_order, note
+
+
+async def sale_cost_breakdown(session: AsyncSession, resale: Decimal, channel: str = "ebay", fee_model: str = "legacy") -> SaleCosts:
+    """What it costs to sell a phone: the channel's fee plus postage out and packaging.
+
+    `fee_model="legacy"` (the buy page): one flat eBay fee %, your ebay_fee_pct_assumption (default 12.8% + 30p, eBay's
+    rate for "most categories"). `fee_model="phone"` (the browser extension): eBay's real phone fee schedule, see
+    ebay_phone_fees. Vinted and Facebook charge sellers no fee. Postage and packaging use your defaults on every channel
+    (deliberately cautious: it assumes you absorb them)."""
     postage = await config_service.get_setting_decimal(session, "default_postage_cost", Decimal("2.98"))
     packaging = await config_service.get_setting_decimal(session, "default_packaging_cost", Decimal("1.00"))
+    if channel == "ebay" and fee_model == "phone":
+        fees, fee_pct, fee_fixed, note = await ebay_phone_fees(session, resale)
+        return SaleCosts(fees=fees, postage=postage, packaging=packaging, fee_pct=fee_pct, fee_fixed=fee_fixed, fee_note=note)
+    fee_pct = await config_service.get_setting_decimal(session, "ebay_fee_pct_assumption", Decimal("12.8"))
+    fee_fixed = await config_service.get_setting_decimal(session, "ebay_fixed_fee_assumption", Decimal("0.30"))
     if channel != "ebay":
         fee_pct, fee_fixed = Decimal("0"), Decimal("0")
     fees = (resale * fee_pct / Decimal("100") + fee_fixed).quantize(TWO_DP, rounding=ROUND_HALF_UP)
@@ -268,22 +312,26 @@ class ResaleValue:
     haircut_pct: Decimal = Decimal("0")
 
 
-async def resale_value(session: AsyncSession, phone_model_id: int, storage: Optional[str]) -> ResaleValue:
+async def resale_value(session: AsyncSession, phone_model_id: int, storage: Optional[str], strict: bool = False) -> ResaleValue:
     """What a working one of these sells for: the latest USED price observation for this model and storage (after the
     asking-price haircut, if it is based on asking prices), else a model-wide observation, else the model's default
-    sale price. NONE if the bot has no idea."""
+    sale price. NONE if the bot has no idea.
+
+    `strict=True` (the browser extension) is exactly that model + storage + Used condition and nothing else: no
+    model-wide price (a 128GB is not a 512GB) and no default price. No data means NONE, not a guess."""
     haircut = await config_service.get_setting_decimal(session, "asking_price_haircut_pct", Decimal("0"))
     obs = await latest_observation(session, phone_model_id, storage, PriceConditionBucket.USED)
-    if obs is None and storage is not None:
+    if obs is None and storage is not None and not strict:
         obs = await latest_observation(session, phone_model_id, None, PriceConditionBucket.USED)
     if obs is not None:
         is_estimate = obs.source == PriceDataSource.ACTIVE_LISTING_ESTIMATE
         return ResaleValue(amount=apply_haircut(obs.median_price, is_estimate, haircut),
                            source="ASKING" if is_estimate else "SOLD", observed_at=obs.observed_at,
                            sample_count=obs.sample_count, haircut_pct=haircut if is_estimate else Decimal("0"))
-    model = await session.get(PhoneModelConfig, phone_model_id)
-    if model is not None and model.default_sale_price:
-        return ResaleValue(amount=model.default_sale_price, source="MODEL_DEFAULT")
+    if not strict:
+        model = await session.get(PhoneModelConfig, phone_model_id)
+        if model is not None and model.default_sale_price:
+            return ResaleValue(amount=model.default_sale_price, source="MODEL_DEFAULT")
     return ResaleValue(amount=None, source="NONE")
 
 

@@ -5,9 +5,12 @@ It uses the same rules as the buy page, through the same code, so a phone is wor
     profit = sell value - selling costs - what you pay (item + postage + fees) - repair cost
     ROI    = profit / (what you pay + repair cost)
 
-  * Sell value: the latest *working* price for that model and storage in your /pricing data (after your asking-price
-    haircut), else the model's default price, else you type one. See pricing.resale_value.
-  * Selling costs: your eBay fee settings, postage out and packaging. Vinted and Facebook have no seller fee.
+  * Sell value: the latest sold price for that exact model, storage and USED condition in your /pricing data, and nothing
+    else: no model-wide price, no default price (pricing.resale_value, strict). Then, because market prices flatter,
+    SELL_VALUE_MARGIN % (default 10) comes off. If Face ID doesn't work and can't be fixed, another 30% comes off that.
+    A figure you type yourself is used exactly as typed.
+  * Selling costs: eBay's real UK phone fees (6.9% + 0.35% regulatory + 40p per order for a business seller, nothing for a
+    private seller; every number is a /config setting), plus postage out and packaging. Vinted and Facebook charge no fee.
   * Repair cost: each part you tick is priced from what you actually paid for it on that exact model, then your
     defaults, then built-in placeholders, plus contingency and labour. See repair_estimate.price_parts.
   * Battery: health under 80% means a battery is needed (BATTERY_SERVICE_BELOW). 80% and above is fine.
@@ -18,6 +21,7 @@ Nothing here writes to the database; `estimate` is a pure read, safe to call on 
 from __future__ import annotations
 
 import datetime as dt
+import dataclasses
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Optional
 
@@ -34,7 +38,8 @@ FAULT_PARTS = ["Screen", "Back Glass", "Battery", "Charging Port / Flex", "Rear 
                "Speaker", "Housing", "Home Button"]
 _CANON = {p.lower(): p for p in FAULT_PARTS}
 SELL_CHANNELS = [("ebay", "eBay"), ("vinted", "Vinted"), ("facebook", "Facebook"), ("other", "Other")]
-BOARD_FAULT_LABEL = "Board / water / Face ID fault (can't be priced)"
+BOARD_FAULT_LABEL = "Water / no power / board fault (can't be priced)"
+FACE_ID_LABEL = "Face ID not working (can't be repaired: accepted, sell value cut)"
 BATTERY_BELOW = repair_estimate.BATTERY_SERVICE_BELOW
 
 
@@ -76,6 +81,7 @@ class EstimateRequest(BaseModel):
     sell_value: Optional[Decimal] = Field(default=None, ge=0, le=100000)   # your own figure; None = use the bot's data
     faults: list[str] = Field(default_factory=list, max_length=12)
     board_fault: bool = False
+    face_id_broken: bool = False                  # can't be repaired: it just sells for less (face_id_devaluation_pct)
     battery_health: Optional[int] = Field(default=None, ge=0, le=100)
     battery_na: bool = False
     repair_cost: Optional[Decimal] = Field(default=None, ge=0, le=10000)   # your own figure; None = estimate it
@@ -87,10 +93,19 @@ class EstimateRequest(BaseModel):
 
 
 def fault_hints(text: str) -> dict[str, Any]:
-    """What the listing text says is wrong, read with the buy page's fault scanner. Only prefills the panel."""
+    """What the listing text says is wrong, read with the buy page's fault scanner. Only prefills the panel.
+    Face ID is reported on its own (it's priced as a devaluation, not a gamble); board_reason is everything else."""
     scan = repair_estimate.scan_faults(text or "")
+    reasons = repair_estimate.board_reasons(text or "")
+    face_id = any(r.startswith("Face ID") for r in reasons)
+    board = next((r for r in reasons if not r.startswith("Face ID")), None)
     health = scan.battery_health if scan.battery_health and 0 < scan.battery_health <= 100 else None
-    return {"parts": [p for p in scan.parts if p in FAULT_PARTS], "board_reason": scan.board_reason, "battery_health": health}
+    return {"parts": [p for p in scan.parts if p in FAULT_PARTS], "board_reason": board, "face_id": face_id, "battery_health": health}
+
+
+def num(x: Decimal) -> str:
+    """A number for display: 10 -> "10", 0.35 -> "0.35". (Decimal("10").normalize() would print as "1E+1".)"""
+    return format(Decimal(x).normalize(), "f")
 
 
 def _money(x: Optional[Decimal]) -> Optional[str]:
@@ -125,24 +140,42 @@ async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any
     if model is None:
         raise EstimateError("That phone model isn't in the catalog any more. Reload the panel.")
     get = config_service.get_setting_decimal
+    margin_pct = await get(session, "sell_value_margin_pct", Decimal("10"))
+    face_id_pct = await get(session, "face_id_devaluation_pct", Decimal("30"))
     min_profit = await get(session, "min_profit_gbp", Decimal("20.00"))
     min_roi = await get(session, "min_roi_pct", Decimal("15"))
     suspicious_pct = await get(session, "deal_suspicious_pct", Decimal("50"))
     flat = await get(session, "default_repair_cost_assumption", Decimal("60.00"))
     notes: list[str] = []
 
-    # ---- sell value
+    # ---- sell value: this exact model + storage + Used condition, less a safety margin, less the Face ID devaluation
     storage = config_service.normalise_storage(req.storage) if req.storage else None
+    adjustments: list[dict[str, str]] = []
     if req.sell_value is not None and req.sell_value > 0:
         resale = pricing.ResaleValue(amount=req.sell_value, source="MANUAL")
+        market = resale.amount
+        if req.face_id_broken:
+            notes.append("Your own sell value is used exactly as typed: allow for the Face ID problem in it yourself.")
     else:
-        resale = await pricing.resale_value(session, model.id, storage)
+        resale = await pricing.resale_value(session, model.id, storage, strict=True)
+        market = resale.amount
+        if resale.amount is not None:
+            amount = resale.amount
+            for label, pct, on in ((f"{margin_pct.normalize():f}% safety margin", margin_pct, margin_pct > 0),
+                                   (f"{face_id_pct.normalize():f}% Face ID not working", face_id_pct, req.face_id_broken and face_id_pct > 0)):
+                if on:
+                    cut = (amount * pct / Decimal("100")).quantize(TWO, rounding=ROUND_HALF_UP)
+                    adjustments.append({"label": label, "pct": num(pct), "amount": _money(-cut)})
+                    amount -= cut
+            resale = dataclasses.replace(resale, amount=amount)
     if resale.source == "ASKING":
-        notes.append("The sell value is based on asking prices, not sold prices: treat it as optimistic.")
-    elif resale.source == "MODEL_DEFAULT":
-        notes.append("No price data for this model and storage: using the model's default price. Fetch a price or type your own.")
+        notes.append("The market price is based on asking prices, not sold prices: treat it as optimistic.")
     elif resale.source == "NONE":
-        notes.append("No sell value yet: fetch a price or type your own to see the profit.")
+        where = f"{model.model} {storage}" if storage else model.model
+        notes.append(f"No sold-price data for {where} in Used condition." + ("" if storage else " Enter the storage: prices are storage-specific.")
+                     + " Fetch a price or type your own to see the profit.")
+    if req.face_id_broken:
+        notes.append(f"Face ID can't be repaired: it's recorded as a known fault and the sell value is cut by {face_id_pct.normalize():f}%.")
 
     # ---- repair
     parts, battery_added = effective_parts(req.faults, req.battery_health, req.battery_na)
@@ -164,7 +197,7 @@ async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any
 
     # ---- what you pay, what selling costs, the answer
     total_paid = (req.price + req.postage).quantize(TWO, rounding=ROUND_HALF_UP)
-    sale = await pricing.sale_cost_breakdown(session, resale.amount, req.sell_channel) if resale.amount else None
+    sale = await pricing.sale_cost_breakdown(session, resale.amount, req.sell_channel, fee_model="phone") if resale.amount else None
     invested = total_paid + repair_total
     profit = roi = roi_exact = pay_total = pay_item = None
     if resale.amount is not None and sale is not None:
@@ -193,18 +226,19 @@ async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any
         verdict = "thin"
 
     return {
-        "sell_value": {"amount": _money(resale.amount), "source": resale.source, "label": _source_label(resale),
+        "sell_value": {"amount": _money(resale.amount), "market": _money(market), "adjustments": adjustments,
+                       "source": resale.source, "label": _source_label(resale),
                        "observed_at": resale.observed_at.isoformat() if resale.observed_at else None,
                        "needs_price": resale.source in ("NONE", "MODEL_DEFAULT")},
         "selling_costs": None if sale is None else {
-            "channel": req.sell_channel, "fees": _money(sale.fees), "postage": _money(sale.postage),
+            "channel": req.sell_channel, "fees": _money(sale.fees), "fee_note": sale.fee_note, "postage": _money(sale.postage),
             "packaging": _money(sale.packaging), "total": _money(sale.total)},
         "cost": {"item": _money(req.price), "postage": _money(req.postage), "total_paid": _money(total_paid)},
         "repair": {"total": _money(repair_total), "lines": lines, "contingency": _money(contingency), "labour": _money(labour),
                    "basis": basis, "overridden": req.repair_cost is not None, "parts": parts, "battery_added": battery_added},
         "profit": _money(profit), "roi_pct": None if roi is None else str(roi),
         "pay_up_to": None if pay_total is None else {"total": _money(pay_total), "item": _money(pay_item)},
-        "thresholds": {"min_profit": _money(min_profit), "min_roi": str(min_roi.normalize())},
+        "thresholds": {"min_profit": _money(min_profit), "min_roi": num(min_roi)},
         "verdict": verdict,
         "notes": notes,
     }
@@ -222,5 +256,6 @@ def summary_line(est: dict[str, Any]) -> str:
     if est["profit"] is None:
         return "Estimate at purchase: no sell value known."
     roi = f", ROI {est['roi_pct']}%" if est.get("roi_pct") is not None else ""
-    return (f"Estimate at purchase: sells for £{sv['amount']}, based on {sv['label']}; repair £{rp['total']}; "
+    cuts = "".join(f", less {a['label']}" for a in sv.get("adjustments", []))
+    return (f"Estimate at purchase: sells for £{sv['amount']}, based on {sv['label']}{cuts}; repair £{rp['total']}; "
             f"profit {signed_money(est['profit'])}{roi}.")

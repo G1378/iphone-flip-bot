@@ -314,6 +314,13 @@ def assess(phone: Phone, ctx: Context) -> Optional[Situation]:
     repair = _active_repair(phone)
     base.update(open_faults=open_faults, repair=repair)
 
+    # ---- a phone that hasn't been tested yet is tested BEFORE it's repaired, even if the listing (or the buyer) already
+    # named faults. It was bought remotely: it can't be repaired until it arrives and is checked in, and the tests find
+    # what the listing didn't say. (Without this, a phone bought with a known fault skipped "Run the tests" entirely.)
+    if (s in ("PURCHASED", "AWAITING_TEST") and repair is None and "TEST" not in ctx.overrides.get(phone.id, set())
+            and (untested or not cosmetics.condition_complete(phone))):
+        return Situation(stage="TEST", **base)
+
     # ---- repair branch: open faults, an active repair, or flagged as needing repair
     if open_faults or repair is not None or s in ("REPAIR_REQUIRED", "AWAITING_PARTS"):
         outstanding = _outstanding_lines(repair)
@@ -328,9 +335,6 @@ def assess(phone: Phone, ctx: Context) -> Optional[Situation]:
             return Situation(stage="REPAIR", **base)
         return Situation(stage="VERIFY", **base)
 
-    if (s in ("PURCHASED", "AWAITING_TEST") and "TEST" not in ctx.overrides.get(phone.id, set())
-            and (untested or not cosmetics.condition_complete(phone))):
-        return Situation(stage="TEST", **base)
     if s in ("PURCHASED", "AWAITING_TEST", "TESTED"):
         return Situation(stage="PREP", **base)
     if s == "READY_FOR_LISTING":
@@ -393,6 +397,13 @@ def _test_spec(sit: Situation) -> TicketSpec:
     if missing:
         lines.append(f"**Still to record:** {', '.join(missing)} (graded A*, A, B, C or D per part; battery health "
                      "or 'not applicable'). `/condition` records them.")
+    known = [f.description for f in sit.open_faults]
+    accepted = [f.description for f in sit.phone.faults if f.status == FaultStatus.WONT_FIX]
+    if known:
+        lines.append("**Already noted (from the listing):** " + "; ".join(known) + ". Don't log these again: the repair "
+                     "starts once testing is done, and testing may find more.")
+    if accepted:
+        lines.append("**Known and accepted (not repairable):** " + "; ".join(accepted))
     if sit.phone.current_status == "PURCHASED":
         lines.append(
             "**Check-in first:** photos as received, IMEI matches the advert, iCloud / Activation Lock and "

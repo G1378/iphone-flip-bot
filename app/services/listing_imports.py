@@ -31,7 +31,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.models.commerce_models import Order, OrderLine
 from app.models.config_models import PartTypeConfig, PhoneModelConfig
-from app.models.enums import AcquisitionType, DealStatus, InventoryEventType
+from app.models.enums import AcquisitionType, DealStatus, FaultStatus, InventoryEventType
 from app.models.import_models import ListingImport
 from app.models.inventory_models import Phone
 from app.models.pricing_models import DealAlert
@@ -43,6 +43,7 @@ from app.services import phones as phones_service
 from app.services.events import log_event
 
 MAX_KEY_LEN = 320
+D = Decimal
 logger = logging.getLogger(__name__)
 
 
@@ -347,7 +348,8 @@ class ImportRequest(BaseModel):
     sell_value: Optional[Decimal] = Field(default=None, ge=0, le=100000)      # your own figure, if you overrode the bot's
     repair_cost: Optional[Decimal] = Field(default=None, ge=0, le=10000)      # your own figure, if you overrode the estimate
     faults: list[str] = Field(default_factory=list, max_length=12)           # parts that need replacing (Screen, Battery ...)
-    board_fault: bool = False                                                # water / no power / Face ID / board: can't be priced
+    board_fault: bool = False                                                # water / no power / board: can't be priced
+    face_id_broken: bool = False                                             # can't be repaired: recorded as accepted, sells for less
     battery_health: Optional[int] = Field(default=None, ge=0, le=100)
     battery_na: bool = False
 
@@ -458,6 +460,8 @@ async def build_catalog(session: AsyncSession) -> dict[str, Any]:
         "part_types": list(part_types),
         "fault_parts": listing_estimate.FAULT_PARTS,
         "battery_below": listing_estimate.BATTERY_BELOW,
+        "face_id_pct": listing_estimate.num(await config_service.get_setting_decimal(session, "face_id_devaluation_pct", D("30"))),
+        "sell_margin_pct": listing_estimate.num(await config_service.get_setting_decimal(session, "sell_value_margin_pct", D("10"))),
         "sell_channels": [{"id": i, "label": label} for i, label in listing_estimate.SELL_CHANNELS],
     }
 
@@ -547,9 +551,10 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
             est = await listing_estimate.estimate(session, listing_estimate.EstimateRequest(
                 phone_model_id=model.id, storage=req.storage, price=req.price, postage=req.postage,
                 sell_channel=req.sell_channel, sell_value=req.sell_value, faults=req.faults, board_fault=req.board_fault,
-                battery_health=req.battery_health, battery_na=req.battery_na, repair_cost=req.repair_cost))
-            snapshot["estimate"] = {**est, "inputs": {"channel": req.sell_channel, "faults": req.faults,
-                                                       "board_fault": req.board_fault, "battery_health": req.battery_health}}
+                face_id_broken=req.face_id_broken, battery_health=req.battery_health, battery_na=req.battery_na,
+                repair_cost=req.repair_cost))
+            snapshot["estimate"] = {**est, "inputs": {"channel": req.sell_channel, "faults": req.faults, "board_fault": req.board_fault,
+                                                       "face_id_broken": req.face_id_broken, "battery_health": req.battery_health}}
         except Exception:  # noqa: BLE001
             logger.exception("Profit estimate failed for %s; importing without it", req.url)
     row = ListingImport(listing_key=await _free_key(session, key) if existing else key, site=label, url=req.url[:1000],
@@ -645,8 +650,14 @@ async def _record_faults(session: AsyncSession, phone: Phone, req: ImportRequest
                                        required_part_type_id=part_type.id if part_type else None)
     if req.board_fault:
         await phones_service.add_fault(session, phone, listing_estimate.BOARD_FAULT_LABEL, actor)
+    if req.face_id_broken:
+        # Known and unfixable: it lowers the price, it doesn't need a repair. WONT_FIX keeps it on the phone's record
+        # without the ticket engine waiting for a repair that can never happen.
+        fault = await phones_service.add_fault(session, phone, listing_estimate.FACE_ID_LABEL, actor)
+        fault.status = FaultStatus.WONT_FIX
+        fault.resolved_at = dt.datetime.now(dt.timezone.utc)
     await session.flush()
-    return parts + (["Board / water / Face ID"] if req.board_fault else [])
+    return parts + (["Water / no power / board"] if req.board_fault else []) + (["Face ID (not repairable)"] if req.face_id_broken else [])
 
 
 async def record_photos(session: AsyncSession, import_id: int, files: list[str]) -> None:
