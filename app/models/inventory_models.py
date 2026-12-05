@@ -14,6 +14,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -73,49 +74,9 @@ class Phone(Base, TimestampMixin):
     test_results: Mapped[list["TestResult"]] = relationship(lazy="selectin", back_populates="phone", cascade="all, delete-orphan")
     repairs: Mapped[list["Repair"]] = relationship(lazy="selectin", back_populates="phone")
     installed_parts: Mapped[list["Part"]] = relationship(lazy="selectin", back_populates="installed_phone", foreign_keys="Part.installed_phone_id")
-
-    def display_name(self) -> str:
-        bits = [self.manufacturer, self.model, self.variant, self.storage, self.colour]
-        return " ".join(b for b in bits if b)
-
-
-class Donor(Base, TimestampMixin):
-    """A phone purchased specifically to harvest parts. Internal ID: DF-000001.
-
-    Donors are first-class historical provenance records: they are never
-    deleted, even after teardown - recovered parts continue to reference
-    the donor they came from.
-    """
-
-    __tablename__ = "donors"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    internal_id: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
-
-    manufacturer: Mapped[str] = mapped_column(String(50), default="Apple")
-    model: Mapped[str] = mapped_column(String(80), nullable=False)
-    variant: Mapped[Optional[str]] = mapped_column(String(50))
-    phone_model_id: Mapped[Optional[int]] = mapped_column(ForeignKey("phone_models.id"), index=True)
-    storage: Mapped[Optional[str]] = mapped_column(String(20))
-    colour: Mapped[Optional[str]] = mapped_column(String(40))
-    imei: Mapped[Optional[str]] = mapped_column(String(20))
-    serial_number: Mapped[Optional[str]] = mapped_column(String(40))
-
-    purchase_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
-    purchase_date: Mapped[Optional[dt.date]] = mapped_column(Date)
-    seller_source: Mapped[Optional[str]] = mapped_column(String(150))
-
-    fault_description: Mapped[Optional[str]] = mapped_column(Text)
-    current_status: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
-    location_id: Mapped[Optional[int]] = mapped_column(ForeignKey("locations.id"))
-
-    torn_down_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime(timezone=True))
-    notes: Mapped[Optional[str]] = mapped_column(Text)
-
-    location: Mapped[Optional["Location"]] = relationship(lazy="selectin")
-    catalog_model: Mapped[Optional["PhoneModelConfig"]] = relationship(lazy="selectin", foreign_keys=[phone_model_id])
-    parts_recovered: Mapped[list["Part"]] = relationship(lazy="selectin", back_populates="source_donor")
-    cost_allocations: Mapped[list["CostAllocation"]] = relationship(lazy="selectin", back_populates="donor")
+    # The virtual parts list, created when the phone is marked for parts (empty until then).
+    components: Mapped[list["PhoneComponent"]] = relationship(lazy="selectin", back_populates="phone", cascade="all, delete-orphan",
+                                                              order_by="PhoneComponent.id")
 
     def display_name(self) -> str:
         bits = [self.manufacturer, self.model, self.variant, self.storage, self.colour]
@@ -144,14 +105,12 @@ class Part(Base, TimestampMixin):
     part_type_id: Mapped[int] = mapped_column(ForeignKey("part_types.id"), nullable=False)
 
     source_type: Mapped[PartSourceType] = mapped_column(nullable=False)
-    source_donor_id: Mapped[Optional[int]] = mapped_column(ForeignKey("donors.id"))
+    # For HARVESTED parts: the phone it was pulled out of.
     source_phone_id: Mapped[Optional[int]] = mapped_column(ForeignKey("phones.id"))
     source_order_line_id: Mapped[Optional[int]] = mapped_column(ForeignKey("order_lines.id"))
 
-    # Current effective cost basis. The authoritative *historical* trail
-    # lives in CostAllocation (for donor parts) - this column is a
-    # convenience cache of the current allocation, kept in sync by the
-    # allocation service, never edited directly for donor-sourced parts.
+    # Cost basis of this part. For a HARVESTED part it is fixed when the phone is marked for parts: that phone's
+    # total cost (item + postage) divided by its working parts (see services/harvest.py).
     cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
 
     condition: Mapped[Optional[str]] = mapped_column(String(100))
@@ -176,11 +135,10 @@ class Part(Base, TimestampMixin):
     notes: Mapped[Optional[str]] = mapped_column(Text)
 
     part_type: Mapped["PartTypeConfig"] = relationship(lazy="selectin")
-    source_donor: Mapped[Optional["Donor"]] = relationship(lazy="selectin", back_populates="parts_recovered")
+    source_phone: Mapped[Optional["Phone"]] = relationship(lazy="selectin", foreign_keys=[source_phone_id])
     location: Mapped[Optional["Location"]] = relationship(lazy="selectin")
     installed_phone: Mapped[Optional["Phone"]] = relationship(lazy="selectin", back_populates="installed_parts", foreign_keys=[installed_phone_id])
     compatible_model_links: Mapped[list["PartCompatibleModel"]] = relationship(lazy="selectin", cascade="all, delete-orphan")
-    cost_allocations: Mapped[list["CostAllocation"]] = relationship(lazy="selectin", back_populates="part")
 
     def compatible_model_ids(self) -> set[int]:
         return {link.phone_model_id for link in self.compatible_model_links}
@@ -239,3 +197,36 @@ class TestResult(Base):
 
     phone: Mapped["Phone"] = relationship(lazy="selectin", back_populates="test_results")
     test_definition: Mapped["TestDefinition"] = relationship(lazy="selectin")
+
+
+class PhoneComponent(Base, TimestampMixin):
+    """One part inside a phone that has been marked for parts: the 'virtual parts list'.
+
+    Created for every part the phone has when it is marked for parts (after testing). Working parts get an equal
+    share of the phone's total cost (item + postage); parts that don't work get nothing and are never pulled.
+    A component stays virtual (status IN_PHONE) until you physically remove it and press pull, which creates a real
+    stock `Part` (source HARVESTED) carrying this cost. Other phones' repairs can already be matched against the
+    virtual list, so a battery that is still in the donor phone shows up as the answer to another phone's need.
+    """
+
+    __tablename__ = "phone_components"
+    __table_args__ = (UniqueConstraint("phone_id", "part_type_id", name="uq_phone_component"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone_id: Mapped[int] = mapped_column(ForeignKey("phones.id"), nullable=False, index=True)
+    part_type_id: Mapped[int] = mapped_column(ForeignKey("part_types.id"), nullable=False)
+
+    working: Mapped[bool] = mapped_column(Boolean, default=True)
+    why_not: Mapped[Optional[str]] = mapped_column(String(120))     # why a part is not counted (failed test, locked board ...)
+    cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
+    # IN_PHONE (still inside, can be pulled) | PULLED (a stock Part exists) | NOT_WORKING (never pulled)
+    status: Mapped[str] = mapped_column(String(20), default="IN_PHONE", index=True)
+    part_id: Mapped[Optional[int]] = mapped_column(ForeignKey("parts.id"))
+    marked_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime(timezone=True))
+    pulled_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime(timezone=True))
+    # Set once when the part has sat unused for harvest_sell_after_days and a "sell it" ticket was raised.
+    sell_flagged_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime(timezone=True))
+
+    phone: Mapped["Phone"] = relationship(lazy="selectin", back_populates="components")
+    part_type: Mapped["PartTypeConfig"] = relationship(lazy="selectin")
+    part: Mapped[Optional["Part"]] = relationship(lazy="selectin", foreign_keys=[part_id])

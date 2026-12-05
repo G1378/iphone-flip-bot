@@ -20,6 +20,7 @@ from app.jobs.sheets_sync_job import run_sheets_sync
 from app.services import config_service
 from app.services import deal_queue
 from app.services import deals as deals_service
+from app.services import harvest as harvest_service
 from app.services import listing_photos
 from app.models.enums import DealSource
 
@@ -136,12 +137,25 @@ class JobScheduler:
         self.scheduler.add_job(self._photo_cleanup_tick, IntervalTrigger(hours=6), id="photo_cleanup",
                                next_run_time=dt.datetime.now(), max_instances=1, coalesce=True)
 
+        # Harvested parts nobody has used for harvest_sell_after_days get a "sell these" ticket (see harvest.flag_unused).
+        self.scheduler.add_job(self._unused_parts_tick, IntervalTrigger(hours=6), id="unused_parts",
+                               max_instances=1, coalesce=True)
+
         self.scheduler.start()
 
     async def shutdown(self) -> None:
         self.scheduler.shutdown(wait=False)
 
     # ------------------------------------------------------------------
+    async def _unused_parts_tick(self) -> None:
+        try:
+            async with session_scope() as session:
+                raised = await harvest_service.flag_unused(session)
+            if raised:
+                logger.info("Raised %d ticket(s) to sell unused harvested parts: %s", len(raised), ", ".join(raised))
+        except Exception:  # noqa: BLE001 - housekeeping must never crash the bot
+            logger.exception("Unused harvested parts check failed")
+
     async def _photo_cleanup_tick(self) -> None:
         try:
             async with session_scope() as session:

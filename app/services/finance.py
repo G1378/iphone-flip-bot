@@ -27,7 +27,7 @@ def q(value: Decimal) -> Decimal:
 @dataclass
 class TrueCostBreakdown:
     purchase_cost: Decimal = Decimal("0")
-    donor_allocated_cost: Decimal = Decimal("0")
+    harvested_part_cost: Decimal = Decimal("0")
     purchased_part_cost: Decimal = Decimal("0")
     repair_labour_cost: Decimal = Decimal("0")
     external_repair_cost: Decimal = Decimal("0")
@@ -37,7 +37,7 @@ class TrueCostBreakdown:
     @property
     def total(self) -> Decimal:
         return q(
-            self.purchase_cost + self.donor_allocated_cost + self.purchased_part_cost
+            self.purchase_cost + self.harvested_part_cost + self.purchased_part_cost
             + self.repair_labour_cost + self.external_repair_cost + self.shipping_in_cost
             + self.other_expenses
         )
@@ -46,7 +46,7 @@ class TrueCostBreakdown:
 async def compute_true_cost(session: AsyncSession, phone: Phone) -> TrueCostBreakdown:
     """The actual chain of costs a phone has accumulated so far:
     purchase price + every installed part's cost-at-installation snapshot
-    (split by donor-allocated vs purchased) + repair labour/external costs
+    (split by harvested-from-another-phone vs purchased) + repair labour/external costs
     + any expenses tagged directly to this phone. This is always
     reproducible because every input is itself an immutable snapshot."""
     breakdown = TrueCostBreakdown(purchase_cost=phone.purchase_price or Decimal("0"))
@@ -64,8 +64,8 @@ async def compute_true_cost(session: AsyncSession, phone: Phone) -> TrueCostBrea
         for rp in repair.parts:
             if rp.status != RepairPartLineStatus.INSTALLED or rp.cost_at_installation is None:
                 continue
-            if rp.part and rp.part.source_type == PartSourceType.DONOR:
-                breakdown.donor_allocated_cost += rp.cost_at_installation
+            if rp.part and rp.part.source_type == PartSourceType.HARVESTED:
+                breakdown.harvested_part_cost += rp.cost_at_installation
             else:
                 breakdown.purchased_part_cost += rp.cost_at_installation
 
@@ -232,7 +232,7 @@ async def record_sale(
     snapshot = SaleProfitBreakdown(
         sale_id=sale.id,
         purchase_cost=breakdown.purchase_cost,
-        donor_allocated_cost=breakdown.donor_allocated_cost,
+        harvested_part_cost=breakdown.harvested_part_cost,
         purchased_part_cost=breakdown.purchased_part_cost,
         repair_labour_cost=breakdown.repair_labour_cost,
         external_repair_cost=breakdown.external_repair_cost,
@@ -317,22 +317,25 @@ async def period_report(session: AsyncSession, start: dt.date, end: dt.date) -> 
 
 
 async def stock_value(session: AsyncSession) -> dict[str, Decimal]:
-    from app.models.inventory_models import Donor, Part
+    from app.models.inventory_models import Part, PhoneComponent
 
+    # A phone marked for parts is valued by the parts still inside it (their shares of its cost); the ones already
+    # pulled are in `parts`, so counting the whole phone as well would count that money twice.
     phones_stmt = select(func.coalesce(func.sum(Phone.purchase_price), 0)).where(
-        ~Phone.current_status.in_(["SOLD", "SHIPPED", "COMPLETE", "SCRAPPED"])
+        ~Phone.current_status.in_(["SOLD", "SHIPPED", "COMPLETE", "SCRAPPED", "FOR_PARTS", "HARVESTED"])
     )
     phones_value = Decimal(str((await session.execute(phones_stmt)).scalar_one()))
 
     parts_stmt = select(func.coalesce(func.sum(Part.cost), 0)).where(Part.status.in_(["AVAILABLE", "RESERVED"]))
     parts_value = Decimal(str((await session.execute(parts_stmt)).scalar_one()))
 
-    donors_stmt = select(func.coalesce(func.sum(Donor.purchase_price), 0)).where(Donor.current_status == "AWAITING_TEARDOWN")
-    donors_value = Decimal(str((await session.execute(donors_stmt)).scalar_one()))
+    inside_stmt = select(func.coalesce(func.sum(PhoneComponent.cost), 0)).where(
+        PhoneComponent.status == "IN_PHONE", PhoneComponent.working.is_(True))
+    inside_value = Decimal(str((await session.execute(inside_stmt)).scalar_one()))
 
     return {
         "phones": q(phones_value),
         "parts": q(parts_value),
-        "donors_awaiting_teardown": q(donors_value),
-        "total": q(phones_value + parts_value + donors_value),
+        "inside_phones_for_parts": q(inside_value),
+        "total": q(phones_value + parts_value + inside_value),
     }

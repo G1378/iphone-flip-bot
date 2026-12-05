@@ -15,14 +15,14 @@ from app.models.config_models import (  # noqa: F401
     WorkflowStatus,
 )
 from app.models.inventory_models import (  # noqa: F401
-    Donor,
     Part,
     PartCompatibleModel,
     Phone,
+    PhoneComponent,
     PhoneFault,
     TestResult,
 )
-from app.models.repair_models import CostAllocation, Repair, RepairPart  # noqa: F401
+from app.models.repair_models import Repair, RepairPart  # noqa: F401
 from app.models.commerce_models import (  # noqa: F401
     Expense,
     Listing,
@@ -52,13 +52,12 @@ __all__ = [
     "PricingRule",
     "TestDefinition",
     "WorkflowStatus",
-    "Donor",
     "Part",
     "PartCompatibleModel",
     "Phone",
+    "PhoneComponent",
     "PhoneFault",
     "TestResult",
-    "CostAllocation",
     "Repair",
     "RepairPart",
     "Expense",

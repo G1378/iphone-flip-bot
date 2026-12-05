@@ -32,7 +32,6 @@ async def seed_defaults_if_empty(session: AsyncSession) -> None:
     if not (await session.execute(select(WorkflowStatus.id).limit(1))).first():
         for entity_type, rows in (
             ("PHONE", d.PHONE_STATUSES),
-            ("DONOR", d.DONOR_STATUSES),
             ("PART", d.PART_STATUSES),
             ("REPAIR", d.REPAIR_STATUSES),
             ("ORDER", d.ORDER_STATUSES),
@@ -440,7 +439,7 @@ def normalise_storage(text: str) -> str:
 async def resolve_phone_model(session: AsyncSession, text: str, variant: Optional[str] = None) -> PhoneModelConfig:
     """The ONE catalog model this text names, or UnknownPhoneModelError.
 
-    Used everywhere a person types a model (buying phones/donors, ordering parts,
+    Used everywhere a person types a model (buying phones, ordering parts,
     pricing, finding parts). Never creates anything: new models are added on
     purpose with `/config phone-models add`."""
     key = model_key(f"{text}{variant or ''}")
@@ -477,7 +476,7 @@ async def get_or_create_phone_model(session: AsyncSession, manufacturer: str, mo
 
 
 async def phone_model_for(session: AsyncSession, holder) -> PhoneModelConfig:
-    """The catalog model of a Phone or Donor. Falls back to resolving its text
+    """The catalog model of a Phone. Falls back to resolving its text
     (older rows have no phone_model_id) and records the link."""
     if holder.phone_model_id is not None:
         m = await session.get(PhoneModelConfig, holder.phone_model_id)

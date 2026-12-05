@@ -27,8 +27,8 @@ class ListingImport(Base, TimestampMixin):
     listing_key: Mapped[str] = mapped_column(String(320), unique=True, index=True, nullable=False)
     site: Mapped[str] = mapped_column(String(60), nullable=False)
     url: Mapped[str] = mapped_column(String(1000), nullable=False)
-    kind: Mapped[str] = mapped_column(String(10), nullable=False)             # PHONE | DONOR | PART
-    entity_type: Mapped[Optional[str]] = mapped_column(String(10))           # PHONE | DONOR | ORDER
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)             # PHONE | PART
+    entity_type: Mapped[Optional[str]] = mapped_column(String(10))           # PHONE | ORDER
     entity_id: Mapped[Optional[str]] = mapped_column(String(20), index=True)
     title: Mapped[Optional[str]] = mapped_column(String(300))
     snapshot: Mapped[Optional[dict]] = mapped_column(JSON)                    # what the listing said at purchase time

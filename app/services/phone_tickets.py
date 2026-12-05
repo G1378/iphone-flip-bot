@@ -16,6 +16,8 @@ which step the phone is on:
     LIST    create the eBay listing
     SHIP    final check, pack, post (after a sale)
     CLOSE   shipped: confirm delivery and payout
+    MARK    a phone you plan to harvest has been tested: fix its parts' costs (see services/harvest.py)
+    HARVEST a phone marked for parts has parts other phones are waiting for: pull them
 
 A step that has finished is detected from the data, its ticket is closed (the
 Discord message is deleted) and the next step's ticket is opened. While a step
@@ -40,11 +42,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.commerce_models import Order, OrderLine
 from app.models.config_models import TestDefinition
-from app.models.enums import FaultStatus, RepairPartLineStatus, TestOutcome
-from app.models.inventory_models import Part, Phone, PhoneFault, TestResult
+from app.models.enums import AcquisitionType, FaultStatus, RepairPartLineStatus, TestOutcome
+from app.models.inventory_models import Part, Phone, PhoneComponent, PhoneFault, TestResult
 from app.models.repair_models import Repair, RepairPart
 from app.models.task_models import OPEN_TASK_STATUSES, JobChannel, PhoneTicketOverride, Task
 from app.services import config_service, cosmetics, ids
+from app.services import harvest as harvest_service
+from app.services import repair_estimate
 from app.services import part_failures
 from app.services import parts as parts_service
 from app.services import phones as phones_service
@@ -54,13 +58,13 @@ from app.services.events import log_event
 
 logger = logging.getLogger(__name__)
 
-TERMINAL_STATUSES = ("COMPLETE", "SCRAPPED")
+TERMINAL_STATUSES = ("COMPLETE", "SCRAPPED", "HARVESTED")
 ACTIVE_REPAIR_STATUSES = ("PLANNED", "PARTS_RESERVED", "IN_PROGRESS")
 OUTSTANDING_LINES = (RepairPartLineStatus.REQUIRED, RepairPartLineStatus.RESERVED)
 
 STAGE_CATEGORY = {
     "TEST": "Testing", "REPAIR": "Repair", "VERIFY": "Quality Control", "PREP": "Preparation",
-    "LIST": "Listing", "SHIP": "Dispatch", "CLOSE": "After Sale",
+    "LIST": "Listing", "SHIP": "Dispatch", "CLOSE": "After Sale", "MARK": "Parts", "HARVEST": "Parts",
 }
 
 
@@ -72,10 +76,19 @@ class PhoneTicketError(ValueError):
 @dataclass
 class Unit:
     """One physical part needed by a repair line, and where it will come from."""
-    kind: str  # RESERVED | IN_STOCK | ON_ORDER | DRAFTED | TO_ORDER
+    kind: str  # RESERVED | IN_STOCK | ON_ORDER | HARVEST | DRAFTED | TO_ORDER
     part: Optional[Part] = None
     order: Optional[Order] = None
     colour: Optional[str] = None   # frames / back glass still to get: the colour it has to be
+    component: Optional[PhoneComponent] = None   # HARVEST: the part still inside a phone marked for parts
+
+
+@dataclass
+class Pull:
+    """A part still inside a phone marked for parts that another phone's repair is waiting for."""
+    component: PhoneComponent
+    for_phone: Phone
+    line: RepairPart
 
 
 @dataclass
@@ -87,6 +100,9 @@ class Context:
     failures: dict = field(default_factory=dict)  # (phone_id, part_type_id) -> part_failures.FailureInfo
     drafts: dict = field(default_factory=dict)    # phone_id -> its open DRAFT eBay Listing
     offer_terms: dict = field(default_factory=dict)  # phone_id -> listing_builder.BestOfferTerms for that draft
+    pulls: dict = field(default_factory=dict)        # phone_id (marked for parts) -> [Pull]: parts others are waiting for
+    offers: dict = field(default_factory=dict)       # phone_id -> harvest.HarvestPlan: "you could pull this one apart"
+    previews: dict = field(default_factory=dict)     # phone_id -> [harvest.PartLine]: a harvest-plan phone's cost split
 
 
 def _active_repair(phone: Phone) -> Optional[Repair]:
@@ -155,8 +171,22 @@ def stock_hint(rp: RepairPart, phone: Phone, available: dict[int, list[Part]]) -
     return f" ⚠️ {rp.required_part_type.name} in stock but not usable here: {', '.join(bits)}"
 
 
+def _pick_component(comps: list[PhoneComponent], model_id: Optional[int], role: Optional[str],
+                    want: Optional[str]) -> Optional[PhoneComponent]:
+    """A part still inside a phone marked for parts that fits this exact model (and, for a frame / back glass, the
+    colour wanted; a donor phone with no colour recorded still counts, like unverified stock)."""
+    for c in comps:
+        if model_id is None or c.phone.phone_model_id != model_id:
+            continue
+        if role is None or not cosmetics.norm_colour(want) or not cosmetics.norm_colour(c.phone.colour) \
+                or cosmetics.colours_match(c.phone.colour, want):
+            return c
+    return None
+
+
 def allocate_supply(phones: Sequence[Phone], available: dict[int, list[Part]],
-                    on_order: dict[int, list[list]]) -> dict[int, list[Unit]]:
+                    on_order: dict[int, list[list]],
+                    components: Optional[dict[int, list[PhoneComponent]]] = None) -> dict[int, list[Unit]]:
     """Work out, for every outstanding repair line across *all* phones, whether
     its part is reserved, in stock, on order or still needs ordering.
 
@@ -164,6 +194,7 @@ def allocate_supply(phones: Sequence[Phone], available: dict[int, list[Part]],
     don't both claim the single one in stock or the single one on order."""
     stock = {k: list(v) for k, v in available.items()}
     incoming = {k: [list(x) for x in v] for k, v in on_order.items()}
+    virtual = {k: list(v) for k, v in (components or {}).items()}
     lines: list[tuple[dt.datetime, int, RepairPart, Repair, Phone]] = []
     for phone in phones:
         repair = _active_repair(phone)
@@ -220,16 +251,44 @@ def allocate_supply(phones: Sequence[Phone], available: dict[int, list[Part]],
                 stock[type_id].remove(fit)
                 units.append(Unit("IN_STOCK", part=fit))
                 continue
-            slot = next((s for s in incoming.get(type_id, [])
-                         if s[1] > 0 and model_id is not None and s[2] == model_id
-                         and (role is None or not cosmetics.norm_colour(want) or cosmetics.colours_match(s[3], want))), None)
+            def take_slot(draft: bool):
+                return next((s for s in incoming.get(type_id, [])
+                             if s[1] > 0 and model_id is not None and s[2] == model_id and (s[0].status == "DRAFT") == draft
+                             and (role is None or not cosmetics.norm_colour(want) or cosmetics.colours_match(s[3], want))), None)
+            # In order of preference: stock, a placed order, a part still inside a phone marked for parts (free),
+            # a drafted order, and only then "needs ordering".
+            slot = take_slot(False)
             if slot is not None:
                 slot[1] -= 1
-                units.append(Unit("DRAFTED" if slot[0].status == "DRAFT" else "ON_ORDER", order=slot[0]))
+                units.append(Unit("ON_ORDER", order=slot[0]))
+                continue
+            comp = _pick_component(virtual.get(type_id, []), model_id, role, want)
+            if comp is not None:
+                virtual[type_id].remove(comp)
+                units.append(Unit("HARVEST", component=comp))
+                continue
+            slot = take_slot(True)
+            if slot is not None:
+                slot[1] -= 1
+                units.append(Unit("DRAFTED", order=slot[0]))
             else:
                 units.append(Unit("TO_ORDER", colour=want if role else None))
         supply[rp.id] = units
     return supply
+
+
+def needs_from_context(phones: Sequence[Phone], ctx: "Context") -> list[harvest_service.Need]:
+    """Every part a phone you own is missing that nothing covers: not in stock, not on a placed order and not inside
+    another phone marked for parts. These are what a phone bought for parts would fill."""
+    out: list[harvest_service.Need] = []
+    for phone in phones:
+        for rp in _outstanding_lines(_active_repair(phone)):
+            for unit in ctx.supply.get(rp.id, []):
+                if unit.kind in ("TO_ORDER", "DRAFTED"):
+                    out.append(harvest_service.Need(
+                        phone_id=phone.id, phone_internal_id=phone.internal_id, phone_model_id=phone.phone_model_id,
+                        part_type_id=rp.required_part_type_id, part_type=rp.required_part_type.name, kind=unit.kind))
+    return out
 
 
 # ====================================================================== deriving a phone's step
@@ -314,12 +373,21 @@ def assess(phone: Phone, ctx: Context) -> Optional[Situation]:
     repair = _active_repair(phone)
     base.update(open_faults=open_faults, repair=repair)
 
+    # ---- a phone marked for parts is not repaired or sold: it only needs a ticket while other phones wait on its parts
+    if s == "FOR_PARTS":
+        return Situation(stage="HARVEST", **base) if ctx.pulls.get(phone.id) else None
+    parts_plan = phone.acquisition_type == AcquisitionType.PARTS
+
     # ---- a phone that hasn't been tested yet is tested BEFORE it's repaired, even if the listing (or the buyer) already
     # named faults. It was bought remotely: it can't be repaired until it arrives and is checked in, and the tests find
     # what the listing didn't say. (Without this, a phone bought with a known fault skipped "Run the tests" entirely.)
     if (s in ("PURCHASED", "AWAITING_TEST") and repair is None and "TEST" not in ctx.overrides.get(phone.id, set())
-            and (untested or not cosmetics.condition_complete(phone))):
+            and (untested or (not parts_plan and not cosmetics.condition_complete(phone)))):
         return Situation(stage="TEST", **base)
+
+    # ---- bought for its parts and now tested: fix each working part's cost (never repaired or listed)
+    if parts_plan and s != "LISTED":
+        return Situation(stage="MARK", **base)
 
     # ---- repair branch: open faults, an active repair, or flagged as needing repair
     if open_faults or repair is not None or s in ("REPAIR_REQUIRED", "AWAITING_PARTS"):
@@ -349,7 +417,55 @@ def derive_ticket(phone: Phone, ctx: Context) -> Optional[TicketSpec]:
 
 
 def spec_for(sit: Situation, ctx: Context) -> TicketSpec:
+    spec = _spec_for(sit, ctx)
+    plan = ctx.offers.get(sit.phone.id)
+    if plan is not None and sit.stage in ("REPAIR", "PREP", "LIST"):
+        pid = sit.phone.internal_id
+        spec = TicketSpec(spec.stage, spec.title, spec.body + (
+            f"\n\n💡 **Option: pull it apart for parts instead.**\n{harvest_service.describe(plan)}\n"
+            f"Only if you'd rather do that than repair and sell: `/harvest-mark {pid}` fixes each part's cost and offers "
+            "the parts to your other phones."), spec.priority, spec.waiting_reason, spec.due_days)
+    return spec
+
+
+def _mark_spec(sit: Situation, ctx: Context) -> TicketSpec:
     pid = sit.phone.internal_id
+    lines = ctx.previews.get(sit.phone.id) or []
+    working = [l for l in lines if l.working]
+    body = [f"**{pid} is tested and planned for parts.** Marking it fixes the cost of each working part and offers the "
+            "parts to your other phones. Nothing is pulled yet."]
+    if working:
+        body.append(f"**£{sit.phone.purchase_price} ÷ {len(working)} working parts = about £{working[0].share} each**")
+        body.append("\n".join(f"• {l.part} £{l.share}" for l in working))
+    broken = [l for l in lines if not l.working]
+    if broken:
+        body.append("**Not counted (no cost, never pulled):** " + ", ".join(f"{l.part} ({l.why})" for l in broken))
+    body.append("Press **Done** (or `/harvest-mark " + pid + "`) to mark it. If it's actually worth more repaired, "
+                "change its plan instead.")
+    return TicketSpec("MARK", "🧩 Mark it for parts", "\n".join(body), "NORMAL", due_days=2)
+
+
+def _harvest_spec(sit: Situation, ctx: Context) -> TicketSpec:
+    pid = sit.phone.internal_id
+    pulls = ctx.pulls.get(sit.phone.id, [])
+    left = [c for c in sit.phone.components if c.working and c.status == "IN_PHONE"]
+    lines = [f"• **{p.component.part_type.name}** (£{p.component.cost}) → needed by `{p.for_phone.internal_id}`"
+             f" · `/harvest-pull {pid} {p.component.part_type.name}`" for p in pulls]
+    body = [f"**Other phones are waiting for parts from {pid}:**", "\n".join(lines),
+            "Take each part out, then pull it: it goes into stock with its share of the cost and the other phone's ticket "
+            "picks it up. **Done** pulls all of these at once."]
+    spare = len(left) - len(pulls)
+    if spare > 0:
+        body.append(f"{spare} more working part(s) are still in it that nobody needs yet (`/harvest-parts {pid}`).")
+    return TicketSpec("HARVEST", f"🧩 Pull {len(pulls)} part(s) for other phones", "\n".join(body), "NORMAL", due_days=2)
+
+
+def _spec_for(sit: Situation, ctx: Context) -> TicketSpec:
+    pid = sit.phone.internal_id
+    if sit.stage == "MARK":
+        return _mark_spec(sit, ctx)
+    if sit.stage == "HARVEST":
+        return _harvest_spec(sit, ctx)
     if sit.stage == "CLOSE":
         return TicketSpec("CLOSE", "📬 Confirm delivery and close the sale", (
             "The phone is on its way. When the buyer has it and the payout has landed:\n"
@@ -417,10 +533,15 @@ def _repair_spec(sit: Situation, ctx: Context) -> TicketSpec:
     swap_now: list[str] = []
     waiting: list[str] = []
     waiting_names: list[str] = []
+    pull_lines: list[str] = []
     for rp in sit.outstanding:
         name = part_label(rp, sit.phone)
         for unit in ctx.supply.get(rp.id, []):
-            if unit.kind == "RESERVED":
+            if unit.kind == "HARVEST":
+                donor = unit.component.phone
+                pull_lines.append(f"• **{name}** → pull it from `{donor.internal_id}` (marked for parts, £{unit.component.cost})"
+                                  f" · `/harvest-pull {donor.internal_id} {unit.component.part_type.name}`")
+            elif unit.kind == "RESERVED":
                 swap_now.append(f"• **{name}** → `{unit.part.internal_id}` · {_where(unit.part)} (reserved, ready to fit)")
             elif unit.kind == "IN_STOCK":
                 swap_now.append(f"• **{name}** → `{unit.part.internal_id}` · {_where(unit.part)} (in stock)")
@@ -439,6 +560,8 @@ def _repair_spec(sit: Situation, ctx: Context) -> TicketSpec:
     parts: list[str] = []
     if swap_now:
         parts.append("**🔧 Swap now (in stock)**\n" + "\n".join(swap_now))
+    if pull_lines:
+        parts.append("**🧩 Pull from a phone you're harvesting**\n" + "\n".join(pull_lines))
     if waiting:
         parts.append("**📦 Waiting on parts**\n" + "\n".join(waiting))
     plain = [f for f in sit.undiagnosed if f not in sit.flagged]
@@ -464,6 +587,9 @@ def _repair_spec(sit: Situation, ctx: Context) -> TicketSpec:
 
     if swap_now:
         title = f"🔧 Swap parts · {len(swap_now)} now" + (f", {len(waiting)} waiting" if waiting else "")
+        waiting_reason = None
+    elif pull_lines:
+        title = f"🧩 Pull {len(pull_lines)} part(s) from a phone you're harvesting"
         waiting_reason = None
     elif waiting:
         title = "📦 Waiting for parts"
@@ -529,7 +655,7 @@ async def _offer_terms(session: AsyncSession, phones: Sequence[Phone], drafts: d
     return out
 
 
-async def load_context(session: AsyncSession, phones: Sequence[Phone]) -> Context:
+async def load_context(session: AsyncSession, phones: Sequence[Phone], *, harvest: bool = True) -> Context:
     for phone in phones:  # older phones have no catalog link yet: link them if their model text is exact
         if phone.phone_model_id is None:
             try:
@@ -540,15 +666,49 @@ async def load_context(session: AsyncSession, phones: Sequence[Phone]) -> Contex
     for o in (await session.execute(select(PhoneTicketOverride))).scalars().all():
         overrides.setdefault(o.phone_id, set()).add(o.stage)
     available = await _available_parts(session)
-    return Context(
+    ctx = Context(
         definitions=await config_service.list_test_definitions(session),
         overrides=overrides,
-        supply=allocate_supply(phones, available, await _orders_by_part_type(session)),
+        supply=allocate_supply(phones, available, await _orders_by_part_type(session), await harvest_service.virtual_stock(session)),
         available=available,
         failures=await part_failures.failure_info(session),
         drafts=(drafts := await _drafts_by_phone(session, [p.id for p in phones])),
         offer_terms=await _offer_terms(session, phones, drafts),
     )
+    if harvest:
+        await _load_harvest(session, phones, ctx)
+    return ctx
+
+
+async def _load_harvest(session: AsyncSession, phones: Sequence[Phone], ctx: Context) -> None:
+    """Which parts other phones are waiting for, and which tested phones could be pulled apart to supply them."""
+    for phone in phones:
+        for rp in _outstanding_lines(_active_repair(phone)):
+            for unit in ctx.supply.get(rp.id, []):
+                if unit.kind == "HARVEST":
+                    ctx.pulls.setdefault(unit.component.phone_id, []).append(Pull(unit.component, phone, rp))
+    settings = None
+    needs = needs_from_context(phones, ctx)
+    for phone in phones:
+        if phone.current_status in TERMINAL_STATUSES or phone.current_status in harvest_service.NOT_MARKABLE:
+            continue
+        untested, _failed, _n = _test_progress(phone, ctx.definitions)
+        if untested:
+            continue
+        try:
+            if phone.acquisition_type == AcquisitionType.PARTS:
+                ctx.previews[phone.id] = await harvest_service.preview_mark(session, phone)
+                continue
+            if not needs or any(p.status == "INSTALLED" for p in phone.installed_parts):
+                continue
+            if not any(n.phone_model_id == phone.phone_model_id and n.phone_id != phone.id for n in needs):
+                continue
+            settings = settings or await repair_estimate.load_settings(session)
+            plan = await harvest_service.evaluate_phone(session, phone, needs, settings)
+        except config_service.UnknownPhoneModelError:
+            continue
+        if plan is not None and plan.recommended:
+            ctx.offers[phone.id] = plan
 
 
 @dataclass
@@ -704,6 +864,19 @@ async def sync_phone_tickets(session: AsyncSession, only_phone_id: Optional[int]
 # ====================================================================== the Done button
 async def preview_manual_complete(session: AsyncSession, phone: Phone, stage: str) -> str:
     """What pressing Done would do, in plain words (shown before confirming)."""
+    if stage == "MARK":
+        lines = await harvest_service.preview_mark(session, phone)
+        working = [l for l in lines if l.working]
+        if not working:
+            return "No part is working, so there's nothing to mark."
+        return (f"Mark {phone.internal_id} for parts: £{phone.purchase_price} split over {len(working)} working parts "
+                f"(about £{working[0].share} each). Any repair in flight is cancelled.")
+    if stage == "HARVEST":
+        pulls = await _pulls_for(session, phone)
+        if not pulls:
+            return "No other phone is waiting on this one's parts right now."
+        return "Pull these into stock (take them out of the phone first):\n" + "\n".join(
+            f"• {p.component.part_type.name} → for {p.for_phone.internal_id}" for p in pulls)
     if stage == "TEST":
         return "Skip/finish testing. It will be marked **Tested** (if no faults are open)."
     if stage == "REPAIR":
@@ -725,6 +898,14 @@ async def preview_manual_complete(session: AsyncSession, phone: Phone, stage: st
     raise PhoneTicketError(f"Unknown step {stage}.")
 
 
+async def _pulls_for(session: AsyncSession, phone: Phone) -> list[Pull]:
+    phones = await load_phones(session)
+    if phone.id not in {p.id for p in phones}:
+        phones.append(phone)
+    ctx = await load_context(session, phones)
+    return list(ctx.pulls.get(phone.id, []))
+
+
 async def swap_now_items(session: AsyncSession, phone: Phone) -> list[tuple[RepairPart, Part]]:
     phones = await load_phones(session)
     if phone.id not in {p.id for p in phones}:
@@ -741,7 +922,25 @@ async def swap_now_items(session: AsyncSession, phone: Phone) -> list[tuple[Repa
 async def manual_complete(session: AsyncSession, phone: Phone, stage: str, actor_discord_id: int) -> str:
     """The Done button: do the real action that finishes this step, through the
     same services the slash commands use (so history and costs stay correct)."""
-    if stage == "TEST":
+    if stage == "MARK":
+        try:
+            await harvest_service.mark_for_parts(session, phone, actor_discord_id)
+        except harvest_service.HarvestError as e:
+            raise PhoneTicketError(str(e))
+        msg = "Marked for parts: each working part now carries its share of the cost."
+    elif stage == "HARVEST":
+        pulls = await _pulls_for(session, phone)
+        if not pulls:
+            raise PhoneTicketError("No other phone is waiting on this one's parts right now.")
+        done = []
+        for p in pulls:
+            try:
+                part = await harvest_service.pull_part(session, phone, p.component.part_type.name, actor_discord_id)
+            except harvest_service.HarvestError as e:
+                raise PhoneTicketError(str(e))
+            done.append(part.internal_id)
+        msg = "Pulled into stock: " + ", ".join(done)
+    elif stage == "TEST":
         existing = (await session.execute(select(PhoneTicketOverride).where(
             PhoneTicketOverride.phone_id == phone.id, PhoneTicketOverride.stage == "TEST"))).scalar_one_or_none()
         if existing is None:

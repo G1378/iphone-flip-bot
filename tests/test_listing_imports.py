@@ -21,7 +21,7 @@ from app.models.commerce_models import Order
 from app.models.config_models import PhoneModelConfig
 from app.models.enums import DealStatus
 from app.models.import_models import ListingImport
-from app.models.inventory_models import Donor, Part, Phone
+from app.models.inventory_models import Part, Phone
 from app.models.pricing_models import DealAlert
 from app.models.task_models import Task
 from app.services import config_service, listing_imports as li, listing_photos
@@ -114,9 +114,9 @@ async def test_faults_mean_repair_but_negated_faults_do_not(session):
     assert (await sug(session, "iPhone 11 128GB", "Works perfectly, no cracks, not faulty")).acquisition == "RESALE"
 
 
-async def test_for_parts_means_a_donor(session):
+async def test_for_parts_is_still_a_phone_with_a_warning(session):
     s = await sug(session, "iPhone XR for parts")
-    assert s.kind == "DONOR"
+    assert s.kind == "PHONE" and s.acquisition == "REPAIR" and any("Sold for parts" in f for f in s.flags)
 
 
 async def test_replacement_parts_are_recognised_with_their_type(session):
@@ -205,18 +205,18 @@ async def test_a_zero_price_is_refused_so_a_scraping_miss_cannot_log_a_free_phon
 
 
 async def test_the_request_is_validated(session):
-    for bad in (dict(price=D("-1")), dict(quantity=0), dict(url="x"), dict(acquisition="DONOR"), dict(kind="TABLET")):
+    for bad in (dict(price=D("-1")), dict(quantity=0), dict(url="x"), dict(acquisition="DONOR"), dict(kind="DONOR"), dict(kind="TABLET")):
         with pytest.raises(Exception):
             await req(session, **bad)
 
 
-# ================================================================== donors
-async def test_a_donor_import_uses_the_donor_flow(session, actor_id):
-    r = await li.import_listing(session, await req(session, kind="DONOR", title="iPhone 13 Pro for parts", price=D("60"),
-                                                   postage=D("3"), fault="no power"), actor_id)
-    donor = (await session.execute(select(Donor).where(Donor.internal_id == r.internal_id))).scalar_one()
-    assert (donor.purchase_price, donor.current_status, donor.fault_description, donor.seller_source) == (D("63.00"), "AWAITING_TEARDOWN", "no power", "Vinted")
-    assert r.internal_id.startswith("DF-") and r.acquisition == "DONOR"
+# ================================================================== bought for parts
+async def test_a_buy_for_parts_import_is_an_ordinary_phone_with_the_parts_plan(session, actor_id):
+    r = await li.import_listing(session, await req(session, acquisition="PARTS", title="iPhone 13 Pro for parts", price=D("60"),
+                                                   postage=D("3"), locked=True), actor_id)
+    phone = (await session.execute(select(Phone).where(Phone.internal_id == r.internal_id))).scalar_one()
+    assert phone.purchase_price == D("63.00") and phone.current_status == "PURCHASED" and phone.acquisition_type.value == "PARTS"
+    assert r.internal_id.startswith("IP-") and r.acquisition == "PARTS" and phone.lock_status.value == "LOCKED"
 
 
 # ================================================================== parts
@@ -296,9 +296,9 @@ async def test_a_listing_already_bought_from_its_card_is_a_duplicate(session, ac
     assert e.value.existing["source"] == "buy-page" and e.value.existing["internal_id"] == first.internal_id
 
 
-async def test_parts_and_donors_never_touch_deal_cards(session, actor_id):
+async def test_parts_never_touch_deal_cards(session, actor_id):
     alert = await _deal(session, item_id="vinted:4837261")
-    await li.import_listing(session, await req(session, kind="DONOR"), actor_id)
+    await li.import_listing(session, await req(session, kind="PART", part_type="Battery"), actor_id)
     await session.refresh(alert)
     assert alert.status == "PENDING"
 
@@ -321,7 +321,7 @@ async def test_analyse_reports_a_duplicate_and_a_guess(session, actor_id):
 def test_the_discord_card_says_what_to_do_next():
     base = dict(import_id=1, site="vinted", site_label="Vinted", url="https://v/1", title="t", total_paid=D("10"), label="x")
     assert "/receive PO-000001" in str(import_embed(li.ImportResult(kind="PART", internal_id="PO-000001", **base)).to_dict())
-    assert "/teardown" in str(import_embed(li.ImportResult(kind="DONOR", internal_id="DF-000001", **base)).to_dict())
+    assert "Buy for parts" in str(import_embed(li.ImportResult(kind="PHONE", internal_id="IP-000002", acquisition="PARTS", **base)).to_dict())
     e = import_embed(li.ImportResult(kind="PHONE", internal_id="IP-000001", closed_deal_id=7, acquisition="REPAIR", **base)).to_dict()
     assert "Deal #7" in str(e) and "Repair" in str(e)
 
@@ -430,10 +430,10 @@ async def test_anything_after_sold_also_clears_the_photos(session, actor_id, pho
     assert await listing_photos.cleanup_photos(session) == [r.internal_id]
 
 
-async def test_donor_photos_go_when_it_is_torn_down(session, actor_id, photo_dir, public_hosts):
-    r = await _import_with_photos(session, actor_id, kind="DONOR")
+async def test_photos_of_a_phone_go_when_it_is_fully_harvested(session, actor_id, photo_dir, public_hosts):
+    r = await _import_with_photos(session, actor_id, acquisition="PARTS")
     assert await listing_photos.cleanup_photos(session) == []
-    (await session.execute(select(Donor))).scalar_one().current_status = "TORN_DOWN"
+    (await session.execute(select(Phone))).scalar_one().current_status = "HARVESTED"
     await session.flush()
     assert await listing_photos.cleanup_photos(session) == [r.internal_id] and not (photo_dir / r.internal_id).exists()
 

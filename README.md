@@ -171,7 +171,7 @@ commands, which show *status*, never the credential itself).
    `GOOGLE_SHEETS_SPREADSHEET_ID`.
 7. Restart the bot. `/config sheets` will confirm it's configured. The
    background sync job (default every 10 minutes) will start creating and
-   populating the PHONES, DONORS, PARTS, REPAIRS, PURCHASES, ORDERS,
+   populating the PHONES, PHONE_PARTS, PARTS, REPAIRS, PURCHASES, ORDERS,
    LISTINGS, SALES, EXPENSES and DASHBOARD tabs automatically.
 
 ---
@@ -236,7 +236,7 @@ You don't have to organize channels by hand. As an admin, run:
 /setup-channels
 ```
 This creates (or registers, if they already exist) a standard set of
-channels — 🏠 home, 📱 inventory, 🔩 donors-parts, 🔧 repairs, 💷 finance,
+channels — 🏠 home, 📱 inventory, 🔩 parts, 🔧 repairs, 💷 finance,
 🏷️ ebay-listings, ⚙️ admin, 🔔 notifications — and pins a short command
 cheat-sheet in each one. (Requires the bot to have the **Manage Channels**
 permission; if it doesn't, the command tells you so and you can create the
@@ -356,7 +356,7 @@ Commands: `/deal-scan` `/deals` `/buy-page` `/deal-status`.
 ## 10c. Browser extension: a Bought button on Vinted, eBay, Facebook ...
 
 A Chrome extension adds a **💰 Bought** button under phone and part listings. It prefills a form from the page
-(model, storage, colour, price, postage, photos) and records the purchase exactly like `/buy`: phones, donors,
+(model, storage, colour, price, postage, photos) and records the purchase exactly like `/buy`: phones (resell, repair or buy-for-parts),
 or parts (as an order you `/receive` later). It catches duplicates, closes the matching buy-page card, and
 keeps the listing's URL and photos until the phone is sold. It is off until you set `EXTENSION_API_KEY`.
 
@@ -372,7 +372,7 @@ keeps the listing's URL and photos until the phone is sold. It is off until you 
 | Pricing | `/pricing watch` `/pricing unwatch` (admin) `/pricing watchlist` `/pricing table` `/pricing refresh` |
 | Inventory | `/buy` `/stock` `/phone` `/edit-phone` `/move` `/status` `/fault` |
 | Testing | `/testing` `/test` `/test-result` |
-| Donors | `/donor` `/donors` `/teardown` `/donor-parts` `/allocate-cost` |
+| Harvesting | `/harvest-options` `/harvest-mark` `/harvest-parts` `/harvest-pull` `/harvest-undo` (see [docs/HARVEST.md](docs/HARVEST.md)) |
 | Parts | `/parts` `/part` `/find-part` `/reserve-part` `/install-part` `/remove-part` `/scrap-part` `/move-part` `/parts-needed` |
 | Repairs | `/repair` `/repair-status` `/analyse` |
 | Orders | `/order` `/orders` `/receive` |
@@ -383,8 +383,8 @@ keeps the listing's URL and photos until the phone is sold. It is off until you 
 | Config (admin only) | `/config business` `/config users` `/config channels` `/config locations` `/config tests` `/config part-types` `/config phone-models` `/config expense-types` `/config statuses` `/config thresholds` `/config pricing-rules` `/config ebay` `/config sheets` `/config reset-defaults` |
 | Demo | `/demo` (development only) |
 
-Buy/donor/listing flows use **modals** so you never type raw JSON.
-Repair planning and donor teardown use **select menus and buttons**.
+Buy/listing flows use **modals** so you never type raw JSON.
+Repair planning and harvesting use **select menus and buttons**.
 Destructive/high-stakes actions (publishing a listing, completing a
 repair) require an explicit **Confirm/Cancel** button press.
 
@@ -486,10 +486,10 @@ The same check also runs as part of `pytest` (`tests/test_command_tree.py`).
 ```
 
 Admin-only, and refuses to run when `ENVIRONMENT=production` in `.env`.
-Populates: 4 faulty phones bought for repair, 2 donor phones torn down for
-parts (pro-rata cost allocation across recovered parts), a received
+Populates: 4 faulty phones bought for repair, 2 phones bought for parts and
+marked for parts (cost split equally over their working parts), a received
 purchase order for purchased replacement parts, 4 repairs (3 completed
-using a mix of donor and purchased parts, 1 left `AWAITING_PARTS` to show
+using a mix of harvested and purchased parts, 1 left `AWAITING_PARTS` to show
 an in-progress state), 3 phones listed and sold through the mock eBay
 client with full profit breakdowns, and a couple of business expenses.
 Useful for demoing `/report`, `/profit`, `/search`, and `/stock-value`
@@ -507,9 +507,9 @@ pytest -q
 
 The suite runs against a **real PostgreSQL database**, not sqlite or
 mocks (see `tests/conftest.py`), specifically covering the parts of the
-spec that are easy to get subtly wrong: donor cost allocation (pro-rata
-reconciliation, scaling, manual-allocation rejection, non-destructive
-re-allocation history), part reservation/install/removal state
+spec that are easy to get subtly wrong: the harvest cost split (equal shares
+that always add up to what the phone cost, the more-than-half rule, locked
+phones), part reservation/install/removal state
 transitions, repair completion gating, true-cost and profit calculation,
 idempotent eBay order sync (including duplicate-order handling), and
 idempotent Google Sheets sync.
@@ -525,7 +525,7 @@ idempotent Google Sheets sync.
 | "eBay is not configured" | Expected until you complete section 7. Check `/config ebay` for status (never shows the secret itself). |
 | "Google Sheets is not configured" | Expected until you complete section 6. Check `/config sheets`. |
 | Bot container restarts in a loop | Almost always a migration/DB connectivity issue — `docker compose logs bot` will show the Alembic error; check `POSTGRES_PASSWORD` matches between `.env` and what Postgres was initialized with (Postgres only applies `POSTGRES_PASSWORD` on first init of an empty volume). |
-| Numbers look wrong after correcting a mistake | By design, the app never deletes historical financial/inventory rows — use `/edit-phone`, `/status`, or `/allocate-cost` again to layer a correction; check `/part` on any part to see its full allocation history, or query `inventory_events` directly for the full audit trail. |
+| Numbers look wrong after correcting a mistake | By design, the app never deletes historical financial/inventory rows — use `/edit-phone`, `/status`, again to layer a correction; check `/part` on any part, or query `inventory_events` directly for the full audit trail. |
 | Need to reset local dev data | `docker compose down -v` removes the Postgres volume entirely (irreversible — only for local dev, never on a Pi with real data). |
 
 ---

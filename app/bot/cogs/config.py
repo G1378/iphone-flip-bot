@@ -39,7 +39,7 @@ class WipeConfirmModal(discord.ui.Modal, title="Wipe ALL data?"):
             result = await maintenance_service.wipe_all_data(session, include_config=self.include_config)
         e = discord.Embed(title="🧹 All data wiped", colour=discord.Colour.orange())
         e.description = (f"Deleted **{result.total}** rows across {len(result.rows_deleted)} tables. "
-                         "Phone, donor, part and order numbers start again from 1.\n"
+                         "Phone, part and order numbers start again from 1.\n"
                          + ("Settings and catalogs were reset to defaults. " if self.include_config
                             else "Settings, locations, part types, models and test checklist were kept. ")
                          + "Authorized users and registered channels were not touched.")
@@ -305,7 +305,7 @@ class ConfigCog(commands.GroupCog, group_name="config"):
     @app_commands.command(name="statuses", description="Manage workflow statuses for an entity type")
     @app_commands.choices(action=ADD_REMOVE_LIST, entity_type=[
         app_commands.Choice(name="PHONE", value="PHONE"), app_commands.Choice(name="PART", value="PART"),
-        app_commands.Choice(name="DONOR", value="DONOR"), app_commands.Choice(name="REPAIR", value="REPAIR"),
+        app_commands.Choice(name="REPAIR", value="REPAIR"),
         app_commands.Choice(name="ORDER", value="ORDER"), app_commands.Choice(name="LISTING", value="LISTING"),
     ])
     @require_admin()

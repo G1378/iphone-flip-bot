@@ -23,7 +23,7 @@ INITIAL_COGS = [
     "app.bot.cogs.home",
     "app.bot.cogs.inventory",
     "app.bot.cogs.testing",
-    "app.bot.cogs.donors",
+    "app.bot.cogs.harvest",
     "app.bot.cogs.parts",
     "app.bot.cogs.repairs",
     "app.bot.cogs.orders",

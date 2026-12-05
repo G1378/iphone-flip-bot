@@ -15,6 +15,10 @@ It uses the same rules as the buy page, through the same code, so a phone is wor
     defaults, then built-in placeholders, plus contingency and labour. See repair_estimate.price_parts.
   * Battery: health under 80% means a battery is needed (BATTERY_SERVICE_BELOW). 80% and above is fine.
   * Cracked screen / back glass are simply faults that need replacing.
+  * Buy for parts: if the phone isn't a good buy to repair and sell, the same listing is judged as a phone to pull
+    apart (services/harvest.py): when MORE than half its working parts are ones your other phones are waiting for,
+    and what they save you beats what you'd pay, the verdict is "parts" (🔵 buy for parts). A locked phone can't be
+    resold whole, but all its parts except the board still count.
 
 Nothing here writes to the database; `estimate` is a pure read, safe to call on every keystroke.
 """
@@ -22,14 +26,17 @@ from __future__ import annotations
 
 import datetime as dt
 import dataclasses
+import re
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Optional
+
+import logging
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.config_models import PhoneModelConfig
-from app.services import config_service, pricing, repair_estimate
+from app.services import config_service, harvest, pricing, repair_estimate
 
 TWO = Decimal("0.01")
 
@@ -84,12 +91,27 @@ class EstimateRequest(BaseModel):
     face_id_broken: bool = False                  # can't be repaired: it just sells for less (face_id_devaluation_pct)
     battery_health: Optional[int] = Field(default=None, ge=0, le=100)
     battery_na: bool = False
+    locked: bool = False                          # iCloud / activation locked: can't be sold whole, its board is no use
     repair_cost: Optional[Decimal] = Field(default=None, ge=0, le=10000)   # your own figure; None = estimate it
 
     @field_validator("faults")
     @classmethod
     def _known_faults(cls, v: list[str]) -> list[str]:
         return canonical_faults(v)
+
+
+_ICLOUD = re.compile(r"\b(?:icloud|activation|apple\s*id|find\s*my(?:\s*iphone)?)\s*(?:is\s*)?(?:lock(?:ed)?|on|enabled|stuck)\b|\bmdm\b|\bi\s*cloud\s*lock(?:ed)?\b", re.I)
+_NOT_LOCKED = re.compile(r"\b(?:no|not|without|never|removed|off|disabled|free|clean|clear|unlocked)\W+(?:\w+\W+){0,2}$", re.I)
+
+
+def icloud_locked(text: str) -> bool:
+    """Does the listing say it's iCloud / activation locked (or MDM)? A network lock is NOT this: that phone works.
+    'no icloud lock', 'icloud unlocked', 'find my off' are the seller saying it's fine."""
+    for m in _ICLOUD.finditer(text or ""):
+        before = (text or "")[max(0, m.start() - 24):m.start()]
+        if not _NOT_LOCKED.search(before) and not re.search(r"\b(?:off|disabled|removed)\b", m.group(0), re.I):
+            return True
+    return False
 
 
 def fault_hints(text: str) -> dict[str, Any]:
@@ -100,7 +122,11 @@ def fault_hints(text: str) -> dict[str, Any]:
     face_id = any(r.startswith("Face ID") for r in reasons)
     board = next((r for r in reasons if not r.startswith("Face ID")), None)
     health = scan.battery_health if scan.battery_health and 0 < scan.battery_health <= 100 else None
-    return {"parts": [p for p in scan.parts if p in FAULT_PARTS], "board_reason": board, "face_id": face_id, "battery_health": health}
+    return {"parts": [p for p in scan.parts if p in FAULT_PARTS], "board_reason": board, "face_id": face_id, "battery_health": health,
+            "locked": icloud_locked(text)}
+
+
+logger = logging.getLogger(__name__)
 
 
 def num(x: Decimal) -> str:
@@ -214,7 +240,11 @@ async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any
                 and total_paid < resale.amount * suspicious_pct / Decimal("100"):
             notes.append(f"Priced under {suspicious_pct.normalize():f}% of what it sells for: scam, lock or hidden damage until proven otherwise.")
 
-    if req.board_fault:
+    if req.locked:
+        verdict = "locked"          # iCloud / activation locked: it can't be sold whole or repaired into a sale
+        notes.append("Locked (iCloud / activation): it can't be resold whole. Only its parts are worth anything, "
+                     "and its board is not counted.")
+    elif req.board_fault:
         verdict = "gamble"
     elif profit is None:
         verdict = "unknown"
@@ -224,6 +254,11 @@ async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any
         verdict = "good"
     else:
         verdict = "thin"
+
+    # ---- the other way to use it: pull it apart for parts your other phones are waiting for
+    parts_plan = await _parts_plan(session, model, req, parts, total_paid, notes)
+    if parts_plan is not None and parts_plan["recommended"] and verdict != "good":
+        verdict = "parts"
 
     return {
         "sell_value": {"amount": _money(resale.amount), "market": _money(market), "adjustments": adjustments,
@@ -240,7 +275,44 @@ async def estimate(session: AsyncSession, req: EstimateRequest) -> dict[str, Any
         "pay_up_to": None if pay_total is None else {"total": _money(pay_total), "item": _money(pay_item)},
         "thresholds": {"min_profit": _money(min_profit), "min_roi": num(min_roi)},
         "verdict": verdict,
+        "parts_plan": parts_plan,
         "notes": notes,
+    }
+
+
+async def _parts_plan(session: AsyncSession, model: PhoneModelConfig, req: EstimateRequest, broken: list[str],
+                      total_paid: Decimal, notes: list[str]) -> Optional[dict[str, Any]]:
+    """Judge the listing as a phone to pull apart. None if it can't be judged (never stops the estimate)."""
+    try:
+        full = await harvest.part_set_for(session, model.model)
+        checks = harvest.checks_from_flags(full, broken=broken, locked=req.locked, board_fault=req.board_fault,
+                                           face_id_broken=req.face_id_broken)
+        needs = await harvest.open_needs(session)
+        plan = await harvest.evaluate(session, model_id=model.id, total_cost=total_paid, checks=checks, needs=needs,
+                                      board_fault=req.board_fault)
+    except Exception:  # noqa: BLE001 - the repair estimate must still come back
+        logger.exception("Buy-for-parts check failed for %s", model.model)
+        return None
+    recommended = plan.recommended and total_paid > 0
+    if plan.working and not plan.needed:
+        notes.append("None of its parts are needed by your other phones right now.")
+    elif plan.needed and not plan.needed_enough:
+        notes.append(f"Only {plan.needed} of its {plan.working} working parts are needed ({plan.needed_pct}%): buying for "
+                     f"parts needs more than {plan.min_needed_pct.normalize():f}%.")
+    if plan.needed_enough and not plan.profitable and total_paid > 0:
+        notes.append(f"Enough of its parts are needed, but buying it for parts would make {signed_money(_money(plan.profit))}.")
+    if req.board_fault and plan.needed:
+        notes.append(f"Board / water fault: its parts are valued {plan.haircut_pct.normalize():f}% lower in case they're damaged.")
+    return {
+        "recommended": recommended, "working": plan.working, "needed": plan.needed, "needed_pct": str(plan.needed_pct),
+        "min_needed_pct": num(plan.min_needed_pct), "needed_enough": plan.needed_enough,
+        "total_cost": _money(plan.total_cost), "per_part": _money(plan.per_part),
+        "needed_value": _money(plan.needed_value), "leftover_value": _money(plan.leftover_value),
+        "haircut": _money(plan.haircut), "value": _money(plan.value), "profit": _money(plan.profit),
+        "roi_pct": None if plan.roi_pct is None else str(plan.roi_pct), "profitable": plan.profitable,
+        "pay_up_to": {"total": _money(plan.pay_up_to), "item": _money(_floor(plan.pay_up_to - req.postage))},
+        "lines": [{"part": l.part, "working": l.working, "why": l.why, "share": _money(l.share),
+                   "needed_by": l.needed_by, "price": _money(l.price), "price_why": l.price_why} for l in plan.lines],
     }
 
 
@@ -253,6 +325,10 @@ def signed_money(amount: str) -> str:
 def summary_line(est: dict[str, Any]) -> str:
     """One line for the phone's notes: the estimate you bought it on."""
     sv, rp = est["sell_value"], est["repair"]
+    pp = est.get("parts_plan")
+    if est.get("verdict") == "parts" and pp:
+        return (f"Estimate at purchase: bought for parts. {pp['needed']} of {pp['working']} working parts needed elsewhere, "
+                f"worth £{pp['value']} against £{pp['total_cost']} paid ({signed_money(pp['profit'])}).")
     if est["profit"] is None:
         return "Estimate at purchase: no sell value known."
     roi = f", ROI {est['roi_pct']}%" if est.get("roi_pct") is not None else ""

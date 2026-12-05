@@ -341,21 +341,3 @@ async def test_buy_modal_with_a_bad_price_keeps_the_wizard_open(session, scope, 
     await modal.on_submit(interaction)
     wizard.complete.assert_not_awaited()
     assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
-
-
-async def test_donor_modal_has_its_own_box_for_each_field(session, scope, monkeypatch, actor_id):
-    from app.bot.cogs import donors as don
-    from app.models.inventory_models import Donor
-    monkeypatch.setattr(don, "session_scope", scope)
-    wizard = MagicMock()
-    wizard.complete = AsyncMock()
-    model = next(m for m in _models() if m.name == "iPhone 12 Pro")
-    modal = don.BuyDonorModal(model, "128GB", "Pacific Blue", wizard)
-    assert [c.label for c in modal.children][:3] == ["Purchase price (£)", "Bought from (e.g. CEX, eBay, Facebook)",
-                                                     "Fault (why it's a donor, not resale)"]
-    _fill(modal, price="80", source="eBay", fault="Cracked frame", notes="")
-    await modal.on_submit(_interaction(actor_id))
-    wizard.complete.assert_awaited_once()
-    async with scope() as s:
-        donor = (await s.execute(select(Donor))).scalars().one()
-    assert (donor.storage, donor.colour, donor.seller_source) == ("128GB", "Pacific Blue", "eBay")

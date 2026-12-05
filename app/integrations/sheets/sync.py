@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.integrations.sheets.client import SheetsClient, SheetsNotConfiguredError
 from app.models.commerce_models import Expense, Listing, Order, Sale, SaleProfitBreakdown
 from app.models.enums import InventoryEventType
-from app.models.inventory_models import Donor, Part, Phone
+from app.models.inventory_models import Part, Phone, PhoneComponent
 from app.models.repair_models import Repair
 from app.services import finance
 from app.services.events import log_event
@@ -21,9 +21,8 @@ logger = logging.getLogger(__name__)
 SHEET_SPECS: dict[str, list[str]] = {
     "PHONES": ["internal_id", "model", "storage", "colour", "imei", "status", "location",
                "purchase_price", "acquisition_type", "purchase_date", "updated_at"],
-    "DONORS": ["internal_id", "model", "storage", "colour", "purchase_price", "status",
-               "fault_description", "purchase_date", "updated_at"],
-    "PARTS": ["internal_id", "part_type", "fits_models", "source_type", "source_donor", "cost", "grade",
+    "PHONE_PARTS": ["key", "phone", "part_type", "working", "why_not", "cost", "status", "stock_part", "marked_at"],
+    "PARTS": ["internal_id", "part_type", "fits_models", "source_type", "source_phone", "cost", "grade",
               "testing_status", "location", "status", "installed_phone", "updated_at"],
     "REPAIRS": ["internal_id", "phone", "status", "labour_cost", "external_repair_cost",
                 "parts_cost", "total_cost", "started_at", "completed_at"],
@@ -53,24 +52,27 @@ async def _rows_phones(session: AsyncSession) -> list[list[str]]:
     ]
 
 
-async def _rows_donors(session: AsyncSession) -> list[list[str]]:
-    donors = (await session.execute(select(Donor))).scalars().all()
+async def _rows_phone_parts(session: AsyncSession) -> list[list[str]]:
+    """The virtual parts list of every phone marked for parts: one row per part (first column is the key: phone / part type)."""
+    stmt = select(PhoneComponent).options(selectinload(PhoneComponent.phone), selectinload(PhoneComponent.part_type),
+                                          selectinload(PhoneComponent.part))
+    comps = (await session.execute(stmt)).scalars().all()
     return [
-        [d.internal_id, d.display_name(), _s(d.storage), _s(d.colour), _s(d.purchase_price),
-         d.current_status, _s(d.fault_description), _s(d.purchase_date), _s(d.updated_at)]
-        for d in donors
+        [f"{c.phone.internal_id} / {c.part_type.name}", c.phone.internal_id, c.part_type.name, "yes" if c.working else "no", _s(c.why_not), _s(c.cost), c.status,
+         c.part.internal_id if c.part else "", _s(c.marked_at)]
+        for c in comps
     ]
 
 
 async def _rows_parts(session: AsyncSession) -> list[list[str]]:
     stmt = select(Part).options(
         selectinload(Part.part_type), selectinload(Part.location),
-        selectinload(Part.source_donor), selectinload(Part.installed_phone),
+        selectinload(Part.source_phone), selectinload(Part.installed_phone),
     )
     parts = (await session.execute(stmt)).scalars().all()
     return [
         [p.internal_id, p.part_type.name if p.part_type else "", p.model_label(), p.source_type.value,
-         p.source_donor.internal_id if p.source_donor else "", _s(p.cost), _s(p.grade_code),
+         p.source_phone.internal_id if p.source_phone else "", _s(p.cost), _s(p.grade_code),
          p.testing_status.value, p.location.code if p.location else "", p.status,
          p.installed_phone.internal_id if p.installed_phone else "", _s(p.updated_at)]
         for p in parts
@@ -132,24 +134,19 @@ async def _rows_expenses(session: AsyncSession) -> list[list[str]]:
 
 
 async def _rows_purchases(session: AsyncSession) -> list[list[str]]:
-    """Aggregate view of every acquisition cost - phones bought for resale/
-    repair and donors bought for parts - in one ledger-style sheet."""
+    """Aggregate view of every acquisition cost - phones bought for resale,
+    repair or parts - in one ledger-style sheet."""
     phones = (await session.execute(select(Phone))).scalars().all()
-    donors = (await session.execute(select(Donor))).scalars().all()
     rows = [
         [p.internal_id, f"PHONE ({p.acquisition_type.value})", p.display_name(), _s(p.purchase_price), _s(p.purchase_date)]
         for p in phones
-    ]
-    rows += [
-        [d.internal_id, "DONOR", d.display_name(), _s(d.purchase_price), _s(d.purchase_date)]
-        for d in donors
     ]
     return rows
 
 
 ROW_BUILDERS = {
     "PHONES": _rows_phones,
-    "DONORS": _rows_donors,
+    "PHONE_PARTS": _rows_phone_parts,
     "PARTS": _rows_parts,
     "REPAIRS": _rows_repairs,
     "PURCHASES": _rows_purchases,
@@ -198,7 +195,7 @@ async def _sync_dashboard(session: AsyncSession, client: SheetsClient) -> None:
     rows = [
         ["stock_value_phones", str(stock["phones"]), str(today)],
         ["stock_value_parts", str(stock["parts"]), str(today)],
-        ["stock_value_donors_awaiting_teardown", str(stock["donors_awaiting_teardown"]), str(today)],
+        ["stock_value_parts_inside_phones", str(stock["inside_phones_for_parts"]), str(today)],
         ["stock_value_total", str(stock["total"]), str(today)],
         ["month_to_date_revenue", str(month_report.revenue), str(today)],
         ["month_to_date_net_profit", str(month_report.net_profit), str(today)],

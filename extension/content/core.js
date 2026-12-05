@@ -224,6 +224,9 @@
     .result b { font-size: 18px; white-space: nowrap; }
     .result.good { background: #e3f5e9; color: #14622f; } .result.thin { background: #fff2d9; color: #7a4b00; }
     .result.loss { background: #fde3e0; color: #8a1c14; } .result.gamble { background: #eadcf3; color: #4a1f63; }
+    .result.parts { background: #dcebfb; color: #0b4a8a; } .result.locked { background: #e6e6ea; color: #3a3a3c; }
+    .pplan { margin-top: 8px; } .pplan b.pos { color: #14622f; } .pplan b.neg { color: #8a1c14; }
+    .cbtn.lock.on { background: #3a3a3c; color: #fff; }
     .result.unknown { background: #ececf0; color: #48484a; }
     .payup { margin-top: 6px; font-size: 13px; }
     .notes { margin: 6px 0 0; padding-left: 16px; font-size: 11.5px; color: #8e8e93; }
@@ -231,7 +234,8 @@
     @media (prefers-color-scheme: dark) {
       .sect, .profit { border-color: #38383a; } .sect-title { color: #aeaeb2; } .cbtn { background: #2c2c2e; border-color: #48484a; }
       .result.good { background: #173a24; color: #8fd6a8; } .result.thin { background: #3a2f10; color: #ffd98a; }
-      .result.loss { background: #3d1512; color: #ffb4ab; } .result.gamble { background: #2f1d3b; color: #d9b8f0; } .result.unknown { background: #2c2c2e; color: #aeaeb2; }
+      .result.loss { background: #3d1512; color: #ffb4ab; } .result.gamble { background: #2f1d3b; color: #d9b8f0; } .result.parts { background: #12304f; color: #9bc8f5; } .result.locked { background: #2c2c2e; color: #c7c7cc; }
+      .pplan b.pos { color: #8fd6a8; } .pplan b.neg { color: #ffb4ab; } .result.unknown { background: #2c2c2e; color: #aeaeb2; }
       .panel { background: #1c1c1e; color: #f2f2f7; box-shadow: 0 8px 32px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.12); }
       header { border-color: #38383a; } label { color: #aeaeb2; }
       input[type=text], input[type=number] { background: #2c2c2e; border-color: #48484a; }
@@ -262,7 +266,7 @@
 
   const money = (n) => "£" + (Math.round(n * 100) / 100).toFixed(2);
   const num = (v) => { const m = FB.parseMoney(v); return m ? m.amount : 0; };
-  const KINDS = [["PHONE", "Phone"], ["PART", "Part"], ["DONOR", "Donor"]];
+  const KINDS = [["PHONE", "Phone"], ["PART", "Part"]];
 
   FB.openPanel = async () => {
     FB.closePanel();
@@ -278,7 +282,7 @@
     const state = {
       view: "loading", mode: "PHONE", scraped: null, catalog: null, analysis: null, error: null, result: null,
       photos: [], banners: [], dup: null, busy: false,
-      fault: {}, board: false, faceId: false,        // parts to replace; water/no-power/board gamble; Face ID (unfixable: cuts the sell value)
+      fault: {}, board: false, faceId: false, locked: false,   // parts to replace; water/no-power/board gamble; Face ID (unfixable: cuts the sell value); iCloud locked (board no use, parts fine)
       est: null, estError: "", estPending: false, fetching: false,
       touched: { sell: false, repair: false, acq: false },   // true once YOU typed a figure / chose Bought-as (so it isn't overwritten)
       f: { title: "", model: "", storage: "", colour: "", acquisition: "RESALE", price: "", postage: "", imei: "", fault: "",
@@ -324,7 +328,7 @@
       if (r.kind === "PART" && r.received) lines.push(`In stock: ${r.part_ids.join(", ")}`);
       if (r.kind === "PHONE") lines.push("Its ticket is being opened in your tasks channel.");
       if (r.kind === "PHONE" && r.profit != null) lines.push(`Estimated profit ${signed(Number(r.profit))} (${(verdictText[r.verdict] || "").toLowerCase()}).`);
-      if (r.kind === "DONOR") lines.push("Run /teardown when it arrives.");
+      if (r.kind === "PHONE" && r.acquisition === "PARTS") lines.push("Test it when it arrives: its ticket then offers to mark it for parts and split its cost over the working parts.");
       if (r.closed_deal_id) lines.push(`Buy-page deal #${r.closed_deal_id} marked as bought.`);
       if (r.photos_queued) lines.push(`${r.photos_queued} photo${r.photos_queued === 1 ? "" : "s"} saving in the background.`);
       return h("div", { class: "done" },
@@ -370,7 +374,14 @@
     const batteryBad = () => { const n = batteryValue(); return n !== null && !state.f.batteryNa && n < batteryBelow(); };
     const tickedParts = () => ((state.catalog && state.catalog.fault_parts) || []).filter((p) => state.fault[p]);
     const anyFault = () => tickedParts().length > 0 || state.board || batteryBad();
-    const verdictText = { good: "Good deal", thin: "Thin margin", loss: "Loss", gamble: "Gamble: can't price the repair", unknown: "No sell value yet" };
+    // Resale / Repair follow the ticks and "Buy for parts" follows the bot's recommendation, until you choose one yourself.
+    function autoAcquisition() {
+      if (state.touched.acq) return;
+      state.f.acquisition = state.est && state.est.verdict === "parts" ? "PARTS" : anyFault() ? "REPAIR" : "RESALE";
+      for (const [k, btn] of Object.entries(refs.acqBtns || {})) btn.classList.toggle("on", state.f.acquisition === k);
+    }
+    const verdictText = { good: "Good deal", thin: "Thin margin", loss: "Loss", gamble: "Gamble: can't price the repair", unknown: "No sell value yet",
+      parts: "Buy for parts", locked: "Locked: only worth its parts" };
     const signed = (n) => (n < 0 ? "−" : "+") + money(Math.abs(n));
 
     let estTimer = null;
@@ -389,7 +400,7 @@
       const body = {
         phone_model_id: m.id, storage: FB.clean(f.storage) || null, price: num(f.price), postage: num(f.postage),
         sell_channel: f.channel, faults: tickedParts(), board_fault: state.board, face_id_broken: state.faceId,
-        battery_health: batteryValue(), battery_na: !!f.batteryNa,
+        battery_health: batteryValue(), battery_na: !!f.batteryNa, locked: state.locked,
       };
       if (state.touched.sell && num(f.sellValue) > 0) body.sell_value = num(f.sellValue);
       if (state.touched.repair) body.repair_cost = num(f.repair);
@@ -428,6 +439,7 @@
       }
       if (refs.boardChip) refs.boardChip.classList.toggle("on", state.board);
       if (refs.faceChip) refs.faceChip.classList.toggle("on", state.faceId);
+      if (refs.lockChip) refs.lockChip.classList.toggle("on", state.locked);
       if (refs.batteryNote) {
         const n = batteryValue();
         refs.batteryNote.className = "note" + (batteryBad() ? " bad" : "");
@@ -435,10 +447,7 @@
           : batteryBad() ? `Under ${batteryBelow()}%: a new battery is added to the repair.`
           : n !== null ? `${batteryBelow()}% or more: fine.` : `Under ${batteryBelow()}% means a new battery is needed.`;
       }
-      if (!state.touched.acq) {
-        state.f.acquisition = anyFault() ? "REPAIR" : "RESALE";
-        for (const [k, btn] of Object.entries(refs.acqBtns || {})) btn.classList.toggle("on", state.f.acquisition === k);
-      }
+      autoAcquisition();
       scheduleEstimate();
     }
 
@@ -457,11 +466,14 @@
       refs.boardChip = h("button", { type: "button", class: "cbtn gamble", text: "Water / no power / board",
         title: "These can't be priced, so the estimate is marked as a gamble",
         onclick: () => { state.board = !state.board; refreshFaultUI(); } });
+      refs.lockChip = h("button", { type: "button", class: "cbtn lock", text: "iCloud / activation locked",
+        title: "Can't be sold whole. Its board is no use, but every other part still counts for the buy-for-parts check",
+        onclick: () => { state.locked = !state.locked; refreshFaultUI(); } });
       refs.batteryNote = h("div", { class: "note" });
       const naBox = h("input", { type: "checkbox", checked: state.f.batteryNa, onchange: (e) => { state.f.batteryNa = e.target.checked; refreshFaultUI(); } });
       const kidsOut = [
-        h("div", { class: "sect-title", text: "Faults to replace (cracked = replace)" }),
-        h("div", { class: "chipset" }, chips, refs.faceChip, refs.boardChip),
+        h("div", { class: "sect-title", text: "Faults (cracked = needs replacing, so not a usable part)" }),
+        h("div", { class: "chipset" }, chips, refs.faceChip, refs.boardChip, refs.lockChip),
         h("div", { class: "battery" },
           field("Battery health %", textInput("battery", { inputmode: "numeric", placeholder: "e.g. 87", after: refreshFaultUI })),
           h("label", { class: "check" }, naBox, "No reading")),
@@ -496,6 +508,7 @@
       p.resultLabel = h("span"); p.resultValue = h("b");
       p.result = h("div", { class: "result unknown" }, p.resultLabel, p.resultValue);
       p.payup = h("div", { class: "payup" });
+      p.parts = h("div", { class: "pplan" });
       p.notes = h("ul", { class: "notes" });
       p.box = h("div", { class: "profit" },
         h("div", { class: "sect-title", text: "Profit estimate" }),
@@ -505,7 +518,7 @@
         h("div", { class: "prow" }, h("span", { text: "Selling costs" }), p.costs), p.costsMini,
         h("div", { class: "prow" }, h("span", { text: "You pay" }), p.paid),
         h("div", { class: "prow" }, h("span", { text: "Repair £" }), p.repairInput), p.repairMini,
-        p.result, p.payup, p.notes);
+        p.result, p.payup, p.parts, p.notes);
       queueMicrotask(updateProfit);
       return p.box;
     }
@@ -524,6 +537,7 @@
         p.resultLabel.textContent = state.estError || (modelByName(f.model) ? "Working it out ..." : "Pick a model to see the profit.");
         p.resultValue.textContent = "";
         for (const el of [p.sellMini, p.costsMini, p.repairMini, p.payup]) el.textContent = "";
+        p.parts.replaceChildren();
         p.costs.textContent = "–";
         p.fetchBox.replaceChildren(); p.notes.replaceChildren();
         return;
@@ -558,7 +572,31 @@
         p.payup.textContent = est.pay_up_to ? `Pay up to ${money(Number(est.pay_up_to.total))} all-in (item ${money(Number(est.pay_up_to.item))}) for ` +
           `£${est.thresholds.min_profit} profit and ${est.thresholds.min_roi}% ROI.` : "";
       }
+      p.parts.replaceChildren(...partsPlanRows(est, paid));
+      autoAcquisition();
       p.notes.replaceChildren(...est.notes.map((n) => h("li", { text: n })));
+    }
+
+    // "Buy for parts": how many of its working parts your other phones are waiting for, and what that's worth.
+    function partsPlanRows(est, paid) {
+      const pp = est.parts_plan;
+      if (!pp || paid <= 0) return [];
+      const rec = !!pp.recommended;
+      if (!rec && !pp.needed && !state.locked && state.f.acquisition !== "PARTS") return [];
+      const needed = pp.lines.filter((l) => l.working && l.needed_by.length);
+      const gone = pp.lines.filter((l) => !l.working);
+      const rows = [
+        h("div", { class: "sect-title", text: rec ? "🔵 Buy for parts" : "Parts check" }),
+        h("div", { class: "prow" }, h("span", { text: `${pp.needed} of ${pp.working} working parts needed` }), h("b", { text: `${pp.needed_pct}%` })),
+        h("div", { class: "mini", text: pp.needed_enough ? `More than ${pp.min_needed_pct}%: enough of them are wanted.` : `It needs more than ${pp.min_needed_pct}% of its working parts to be wanted.` }),
+        h("div", { class: "prow" }, h("span", { text: "Those parts save you" }), h("b", { text: money(Number(pp.needed_value) - Number(pp.haircut)) })),
+        h("div", { class: "prow" }, h("span", { text: `Each working part costs you (${money(Number(pp.total_cost))} ÷ ${pp.working})` }), h("b", { text: money(Number(pp.per_part)) })),
+        h("div", { class: "prow" }, h("span", { text: "Profit as parts" }), h("b", { class: Number(pp.profit) >= 0 ? "pos" : "neg", text: signed(Number(pp.profit)) + (pp.roi_pct != null ? ` · ROI ${pp.roi_pct}%` : "") })),
+      ];
+      if (needed.length) rows.push(h("div", { class: "mini", text: "Needed: " + needed.map((l) => `${l.part} → ${l.needed_by[0]}`).join(", ") }));
+      if (gone.length) rows.push(h("div", { class: "mini", text: "Not counted: " + gone.map((l) => l.part).join(", ") }));
+      if (pp.pay_up_to && Number(pp.pay_up_to.total) > 0) rows.push(h("div", { class: "payup", text: `For parts, pay up to ${money(Number(pp.pay_up_to.total))} all-in (item ${money(Number(pp.pay_up_to.item))}).` }));
+      return rows;
     }
 
     function formView() {
@@ -600,7 +638,7 @@
 
       refs.acqBtns = {};
       if (isPhone) kids.push(h("div", {}, h("label", {}, "Bought as"), h("div", { class: "seg" },
-        [["RESALE", "Resale"], ["REPAIR", "Repair"]].map(([k, label]) => {
+        [["RESALE", "Resale"], ["REPAIR", "Repair"], ["PARTS", "For parts"]].map(([k, label]) => {
           const btn = h("button", { type: "button", class: f.acquisition === k ? "on" : "", text: label, onclick: () => {
             f.acquisition = k; state.touched.acq = true;           // you chose: stop switching it for you
             for (const [id, b] of Object.entries(refs.acqBtns)) b.classList.toggle("on", id === k);
@@ -663,7 +701,7 @@
         body.acquisition = f.acquisition; body.imei = FB.clean(f.imei) || null;
         // what the profit estimate was based on: the bot recomputes it and keeps it with the phone
         body.sell_channel = f.channel; body.faults = tickedParts(); body.board_fault = state.board;
-        body.battery_health = batteryValue(); body.battery_na = !!f.batteryNa; body.face_id_broken = state.faceId;
+        body.battery_health = batteryValue(); body.battery_na = !!f.batteryNa; body.face_id_broken = state.faceId; body.locked = state.locked;
         if (state.touched.sell && num(f.sellValue) > 0) body.sell_value = num(f.sellValue);
         if (state.touched.repair) body.repair_cost = num(f.repair);
       }
@@ -716,7 +754,7 @@
     const f = state.f;
     f.title = scraped.title;
     f.model = sug.model || ""; f.storage = sug.storage || ""; f.colour = sug.colour || "";
-    f.acquisition = sug.acquisition === "REPAIR" ? "REPAIR" : "RESALE";
+    f.acquisition = sug.acquisition === "REPAIR" ? "REPAIR" : "RESALE";   // "For parts" is chosen for you once the bot recommends it
     f.partType = sug.part_type || "";
     f.price = scraped.price != null ? String(scraped.price) : "";
     const post = (scraped.postage || 0) + (scraped.fees || 0);
@@ -728,6 +766,10 @@
     for (const part of hints.parts || []) if ((catalog.fault_parts || []).includes(part)) state.fault[part] = true;
     if (hints.battery_health) f.battery = String(hints.battery_health);
     if (hints.face_id) state.faceId = true;
+    if (hints.locked) {
+      state.locked = true;
+      state.banners.push({ kind: "info", text: "The listing says it's iCloud / activation locked. It can't be sold whole; the panel checks whether its parts are worth it." });
+    }
     if (hints.board_reason) {
       state.board = true;
       state.banners.push({ kind: "info", text: `The listing mentions ${hints.board_reason}. That can't be priced, so this is a gamble.` });

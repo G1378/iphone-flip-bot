@@ -106,7 +106,7 @@ async def get_part(session: AsyncSession, internal_id: str) -> Optional[Part]:
     stmt = (
         select(Part)
         .where(Part.internal_id == internal_id.upper())
-        .options(selectinload(Part.part_type), selectinload(Part.location), selectinload(Part.source_donor))
+        .options(selectinload(Part.part_type), selectinload(Part.location), selectinload(Part.source_phone))
     )
     return (await session.execute(stmt)).scalar_one_or_none()
 
@@ -120,7 +120,7 @@ async def find_compatible_available_parts(
     stmt = (
         select(Part)
         .where(Part.part_type_id == part_type_id, Part.status == "AVAILABLE")
-        .options(selectinload(Part.location), selectinload(Part.source_donor), selectinload(Part.compatible_model_links))
+        .options(selectinload(Part.location), selectinload(Part.source_phone), selectinload(Part.compatible_model_links))
         .order_by(Part.created_at.asc(), Part.id.asc())
     )
     parts = (await session.execute(stmt)).scalars().all()
@@ -353,7 +353,7 @@ async def find_part_by_type_and_model(session: AsyncSession, part_type_term: str
         .options(
             selectinload(Part.part_type),
             selectinload(Part.location),
-            selectinload(Part.source_donor),
+            selectinload(Part.source_phone),
             selectinload(Part.compatible_model_links),
         )
         .where(PartTypeConfig.name.ilike(f"%{part_type_term}%"), Part.status == "AVAILABLE")

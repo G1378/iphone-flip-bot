@@ -15,7 +15,7 @@ from app.config import settings
 from app.db import session_scope
 from app.jobs.sheets_sync_job import run_sheets_sync, sync_lock
 from app.services import config_service
-from app.services import donors as donors_service
+from app.services import harvest as harvest_service
 from app.services import finance as finance_service
 from app.services import phones as phones_service
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 CHANNEL_PLAN: list[tuple[str, str, str]] = [
     ("home", "🏠-home", "This is your control panel. Run `/home` any time to refresh it."),
     ("inventory", "📱-inventory", "`/buy` `/stock` `/phone` `/edit-phone` `/move` `/status` `/fault` `/testing` `/test` `/test-result` `/search`"),
-    ("donors-parts", "🔩-donors-parts", "`/donor` `/donors` `/teardown` `/donor-parts` `/allocate-cost` `/parts` `/part` `/find-part` `/reserve-part` `/install-part` `/remove-part` `/scrap-part` `/move-part` `/parts-needed`"),
+    ("parts", "🔩-parts", "`/harvest-options` `/harvest-mark` `/harvest-parts` `/harvest-pull` `/parts` `/part` `/find-part` `/reserve-part` `/install-part` `/remove-part` `/scrap-part` `/move-part` `/parts-needed`"),
     ("repairs", "🔧-repairs", "`/repair` `/repair-status` `/analyse` `/order` `/orders` `/receive`"),
     ("finance", "💷-finance", "`/report` `/stock-value` `/profit` `/sales` `/expenses`"),
     ("buy-page", "🛒-buy-page", "Deals found on eBay and Vinted that beat your profit rules appear here as cards. Press **Bought** (records the phone in inventory) or **Reject**. `/deals` `/deal-scan` `/buy-page` `/deal-status`"),
@@ -37,7 +37,7 @@ CHANNEL_PLAN: list[tuple[str, str, str]] = [
 CHANNEL_LOOKUP = {key: (name, cheat) for key, name, cheat in CHANNEL_PLAN}
 
 # Which channels get a jump-button on the home dashboard, and in what order.
-JUMP_ORDER = ["inventory", "donors-parts", "repairs", "tasks", "finance", "buy-page", "ebay-listings", "admin", "notifications"]
+JUMP_ORDER = ["inventory", "parts", "repairs", "tasks", "finance", "buy-page", "ebay-listings", "admin", "notifications"]
 
 
 async def _build_home_embed(session, bot) -> discord.Embed:
@@ -46,7 +46,7 @@ async def _build_home_embed(session, bot) -> discord.Embed:
 
     stock = await finance_service.stock_value(session)
     awaiting_parts = len(await phones_service.list_stock(session, status="AWAITING_PARTS"))
-    donors_awaiting = len(await donors_service.list_donors(session, status="AWAITING_TEARDOWN"))
+    for_parts = len(await harvest_service.marked_phones(session))
 
     today = dt.date.today()
     month_report = await finance_service.period_report(session, today.replace(day=1), today)
@@ -58,7 +58,7 @@ async def _build_home_embed(session, bot) -> discord.Embed:
     )
     e.add_field(name="Stock value", value=f"{currency}{stock['total']}", inline=True)
     e.add_field(name="Awaiting parts", value=str(awaiting_parts), inline=True)
-    e.add_field(name="Donors awaiting teardown", value=str(donors_awaiting), inline=True)
+    e.add_field(name="Phones marked for parts", value=str(for_parts), inline=True)
     e.add_field(name="This month's net profit", value=f"{currency}{month_report.net_profit}", inline=True)
     e.add_field(name="eBay", value="✅ Configured" if bot.ebay_client.configured else "❌ Not configured", inline=True)
     e.add_field(name="Google Sheets", value="✅ Configured" if bot.sheets_client.configured else "❌ Not configured", inline=True)

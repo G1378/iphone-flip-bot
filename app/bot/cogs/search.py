@@ -33,10 +33,6 @@ class SearchCog(commands.Cog):
             e.add_field(name="🔩 Parts", value="\n".join(
                 f"`{p.internal_id}` {p.display_name()} — {p.status}" for p in results.parts
             )[:1024], inline=False)
-        if results.donors:
-            e.add_field(name="🔧 Donors", value="\n".join(
-                f"`{d.internal_id}` {d.display_name()} — {d.current_status}" for d in results.donors
-            )[:1024], inline=False)
         if results.listings:
             e.add_field(name="📋 Listings", value="\n".join(
                 f"`{l.internal_id}` {l.title[:40]} — {l.status}" + (f" (eBay: {l.ebay_listing_id})" if l.ebay_listing_id else "")

@@ -311,7 +311,7 @@ async def test_the_confirmation_still_arrives_if_the_ticket_engine_fails(world, 
     assert "Not opened yet" in fields["🎫 Ticket"]
 
 
-async def test_donors_and_parts_refresh_tickets_but_do_not_claim_a_phone_ticket(world, actor_id, monkeypatch):
+async def test_parts_orders_refresh_tickets_but_do_not_claim_a_phone_ticket(world, actor_id, monkeypatch):
     cog, channel, scope = world
     await _wire_confirmations(cog, scope, monkeypatch)
     ticks = {"n": 0}
@@ -322,13 +322,11 @@ async def test_donors_and_parts_refresh_tickets_but_do_not_claim_a_phone_ticket(
         await real()
 
     monkeypatch.setattr(cog, "engine_tick", counting)
-    donor = await _import_phone(scope, actor_id, kind="DONOR")
     part = await _import_phone(scope, actor_id, kind="PART", url="https://www.ebay.co.uk/itm/315784412345", part_type="Battery")
-    for r in (donor, part):
-        await import_cards.announce_import(cog.bot, r)
-    assert ticks["n"] == 2, "a new order or donor can change what other phones are waiting for"
-    assert donor.ticket is None and part.ticket is None
-    assert not any("Run the tests" in (m.embed.title or "") for m in channel.live), "a donor or order is not a phone to test"
+    await import_cards.announce_import(cog.bot, part)
+    assert ticks["n"] == 1, "a new order can change what other phones are waiting for"
+    assert part.ticket is None
+    assert not any("Run the tests" in (m.embed.title or "") for m in channel.live), "an order is not a phone to test"
 
 
 # ================================================================== "the ticket never showed up": the tasks channel

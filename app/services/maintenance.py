@@ -1,6 +1,6 @@
 """Wiping data while you're still experimenting.
 
-`wipe_all_data` empties every business table (phones, donors, parts, orders, repairs,
+`wipe_all_data` empties every business table (phones, parts, orders, repairs,
 listings, sales, expenses, tickets, history, prices, ID counters) so you can start again
 from PHONE IP-000001. It never touches who may use the bot or which channels are
 registered, so a wipe can't lock you out.

@@ -58,7 +58,7 @@ function startFakePi(key) {
         if (/back glass/i.test(text)) parts.push("Back Glass");
         if (/screen/i.test(text)) parts.push("Screen");
         if (bh && Number(bh) < 80) parts.push("Battery");
-        const hints = { parts, board_reason: /water/i.test(text) ? "water damage" : null, face_id: /face id (is )?(not working|broken|faulty)/i.test(text), battery_health: bh ? Number(bh) : null };
+        const hints = { parts, board_reason: /water/i.test(text) ? "water damage" : null, face_id: /face id (is )?(not working|broken|faulty)/i.test(text), battery_health: bh ? Number(bh) : null, locked: /icloud locked/i.test(text) };
         return send(res, 200, { ok: true, fault_hints: hints, site_label: /ebay/.test(body.url) ? "eBay" : /vinted/.test(body.url) ? "Vinted" : "example.com",
           duplicate: dup ? { internal_id: dup.id, source: "extension" } : null, suggestion: sug });
       }
@@ -92,7 +92,14 @@ function startFakePi(key) {
         const roiExact = profit == null || paid + repair <= 0 ? null : (profit / (paid + repair)) * 100;
         const base = sell == null ? null : sell - costs;
         const payTotal = base == null ? null : Math.max(0, Math.min(base - repair - 20, base / 1.15 - repair));
-        const verdict = body.board_fault ? "gamble" : profit == null ? "unknown" : profit <= 0 ? "loss" : profit >= 20 && roiExact >= 15 ? "good" : "thin";
+        let verdict = body.locked ? "locked" : body.board_fault ? "gamble" : profit == null ? "unknown" : profit <= 0 ? "loss" : profit >= 20 && roiExact >= 15 ? "good" : "thin";
+        // Buy for parts: pretend 8 of the 12 working parts are needed by your other phones when the price is low enough.
+        const working = body.locked ? 12 : 13;
+        const parts_plan = { recommended: !!body.locked && paid > 0 && verdict !== "good", working, needed: 8, needed_pct: ((8 / working) * 100).toFixed(1), min_needed_pct: "50", needed_enough: true,
+          total_cost: r2(paid), per_part: r2(paid / working), needed_value: "180.00", leftover_value: "0.00", haircut: "0.00", value: "180.00", profit: r2(180 - paid),
+          roi_pct: paid > 0 ? (((180 - paid) / paid) * 100).toFixed(1) : null, profitable: 180 > paid, pay_up_to: { total: "120.00", item: "120.00" },
+          lines: [{ part: "Battery", working: true, why: null, share: "5.00", needed_by: ["IP-000012"], price: "20.00", price_why: "default" }, { part: "Logic Board", working: !body.locked, why: body.locked ? "locked" : null, share: "0.00", needed_by: [], price: "70.00", price_why: "default" }] };
+        if (parts_plan.recommended) verdict = "parts";
         return send(res, 200, { ok: true,
           sell_value: { amount: sell == null ? null : r2(sell), market: market == null ? null : r2(market), adjustments, source: src, label: src === "SOLD" ? "sold prices (12 sales, 14 Nov)" : src === "MANUAL" ? "your figure" : "no price data", needs_price: src === "NONE" },
           selling_costs: sell == null ? null : { channel: body.sell_channel, fees: r2(fees), fee_note: "6.9% + 0.35% + 40p per order", postage: "2.98", packaging: "1.00", total: r2(costs) },
@@ -101,17 +108,17 @@ function startFakePi(key) {
                     basis: body.repair_cost != null ? "entered by you" : parts.map((x) => x.toLowerCase() + " £" + DEF[x] + " (default)").join(" + "), overridden: body.repair_cost != null, parts, battery_added: added },
           profit: profit == null ? null : r2(profit), roi_pct: roiExact == null ? null : roiExact.toFixed(1),
           pay_up_to: payTotal == null ? null : { total: r2(payTotal), item: r2(Math.max(0, payTotal - body.postage)) },
-          thresholds: { min_profit: "20.00", min_roi: "15" }, verdict, notes: added ? ["Battery health " + body.battery_health + "% is under 80%: a new battery is added to the repair."] : [] });
+          thresholds: { min_profit: "20.00", min_roi: "15" }, verdict, parts_plan, notes: added ? ["Battery health " + body.battery_health + "% is under 80%: a new battery is added to the repair."] : [] });
       }
       if (req.url === "/ext/v1/import") {
         if (store.has(body.url) && !body.force) return send(res, 409, { ok: false, code: "duplicate", error: "already", existing: { internal_id: store.get(body.url).id, source: "extension" } });
         if (!body.phone_model_id) return send(res, 422, { ok: false, code: "invalid", error: "phone_model_id: required" });
         n += 1;
-        const id = (body.kind === "PART" ? "PO-" : body.kind === "DONOR" ? "DF-" : "IP-") + String(n).padStart(6, "0");
+        const id = (body.kind === "PART" ? "PO-" : "IP-") + String(n).padStart(6, "0");
         store.set(body.url, { id });
         const total = body.kind === "PART" ? body.price * body.quantity + body.postage : body.price + body.postage;
         return send(res, 201, { ok: true, kind: body.kind, internal_id: id, label: "label", site: "Vinted", total_paid: total.toFixed(2),
-          part_ids: [], received: !!body.received, closed_deal_id: null, photos_queued: (body.photos || []).length, profit: "52.63", verdict: "good" });
+          part_ids: [], acquisition: body.acquisition, received: !!body.received, closed_deal_id: null, photos_queued: (body.photos || []).length, profit: "52.63", verdict: "good" });
       }
       send(res, 404, { ok: false });
     });
@@ -501,12 +508,33 @@ async function test(name, fn) {
     same([b.battery_health, b.battery_na, b.board_fault, b.sell_channel, b.acquisition], [74, false, false, "ebay", "REPAIR"]);
   });
 
-  await test("Part and Donor tabs have no profit box", async () => {
+  await test("there is no Donor tab and the Part tab has no profit box", async () => {
     const p = await open("iPhone 13 Pro 256GB Sierra Blue", NOFAULT);
     assert.ok(p.q(".profit"));
+    assert.strictEqual(p.button("Donor"), undefined, "no donor category any more");
     p.button("Part").click(); assert.strictEqual(p.q(".profit"), null);
-    p.button("Donor").click(); assert.strictEqual(p.q(".profit"), null);
     p.button("Phone").click(); await until(() => p.q(".profit"), "profit box back on the Phone tab");
+  });
+
+  await test("a cheap phone whose parts are wanted is recommended as Buy for parts and switches the plan for you", async () => {
+    const bg = newBg();
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", "Cracked screen. icloud locked.", bg);
+    assert.ok(chip(p, "iCloud / activation locked").classList.contains("on"), "the listing says it's locked");
+    await until(() => /Buy for parts/.test(p.q(".result").textContent), "the parts verdict");
+    assert.ok(/Battery → IP-000012/.test(p.text()), "which phone needs which part is shown");
+    assert.ok(p.button("For parts").classList.contains("on"), "the plan follows the recommendation");
+    p.button("Log purchase").click();
+    await until(() => /Test it when it arrives/.test(p.text()), "the done screen explains what happens next");
+    const b = bg.sent.filter((m) => m.path === "/ext/v1/import").at(-1).body;
+    same([b.acquisition, b.locked, b.kind], ["PARTS", true, "PHONE"]);
+  });
+
+  await test("choosing a plan yourself is never overridden by the recommendation", async () => {
+    const p = await open("iPhone 13 Pro 256GB Sierra Blue", "icloud locked");
+    p.button("Resale").click();
+    chip(p, "Screen").click();
+    await settled(p);
+    assert.ok(p.button("Resale").classList.contains("on") && !p.button("For parts").classList.contains("on"));
   });
 
   await test("typing quickly asks the bot once, not on every keystroke", async () => {

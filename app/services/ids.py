@@ -7,7 +7,6 @@ from app.models.config_models import IdSequence
 
 PREFIXES = {
     "phone": "IP",
-    "donor": "DF",
     "part": "PT",
     "repair": "RP",
     "order": "PO",

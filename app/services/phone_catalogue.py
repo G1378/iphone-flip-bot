@@ -4,7 +4,7 @@ Order: oldest series first; inside a series the tiers go up (e / mini, base, Plu
 `sort_order` = series number * 100 + position in the series, so the bot can show the list oldest-first
 (`/config phone-models`) or newest-first (dropdowns, autocomplete) without extra bookkeeping.
 
-These feed the dropdowns when a phone or donor is bought. Colour names are Apple's own and are also what
+These feed the dropdowns when a phone is bought. Colour names are Apple's own and are also what
 frames / back glass are matched on, so keep them consistent. Storage uses the same "128GB" / "1TB" format the
 phones table has always held. Models and options can be added or changed with `/config phone-models`; the
 seeding below never overwrites an option list someone has already set.

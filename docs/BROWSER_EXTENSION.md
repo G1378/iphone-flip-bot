@@ -14,11 +14,11 @@ Chrome on your PC  ──►  http://<pi>:8787  ──►  the bot's services  �
 | You bought | Panel tab | What the bot creates |
 |---|---|---|
 | A phone to resell or repair | **Phone** | A phone (`IP-…`) via the same function as `/buy`. Status `PURCHASED`. |
-| A phone sold for parts | **Donor** | A donor (`DF-…`), `AWAITING_TEARDOWN`. |
+| A phone you will pull apart for parts | **Phone**, plan **For parts** | An ordinary phone (`IP-…`) whose plan is *parts*. Test it, then mark it for parts (see [HARVEST.md](HARVEST.md)). The panel picks this plan for you when it recommends it. |
 | Parts | **Part** | A parts order (`PO-…`) in **Ordered** state. Run `/receive PO-…` when it arrives and the parts appear in stock. Tick **Already received** if you have it in hand and the stock is created straight away. |
 
 - **Prefilled, never blind.** The panel reads title, price, postage, photos and seller from the page, then the bot
-  guesses model, storage, colour, resale/repair and phone/part/donor from the title. Everything is editable.
+  guesses model, storage, colour, resale/repair and phone/part from the title. Everything is editable.
 - **Exact models only.** The model list is your catalog. A model that isn't in it is blocked: add it in Discord with
   `/config phone-models add`, then reopen the panel (same rule as `/buy`).
 - **Duplicates are caught.** A listing is identified by its marketplace id, not its web address, so tracking links,
@@ -29,9 +29,9 @@ Chrome on your PC  ──►  http://<pi>:8787  ──►  the bot's services  �
 - **A ticket is opened, exactly like `/buy`.** A phone from the extension gets the same automatic ticket as one
   bought in Discord ("Run the tests", then swap parts, prep, list, ship ...). The bot runs its ticket engine the
   moment you press **Log purchase**, so the ticket is in `#tasks` straight away instead of up to 20 seconds later.
-- **Discord confirmation.** Each import posts a ✅ message in `#inventory` (phones), `#donors-parts` (donors) or
+- **Discord confirmation.** Each import posts a ✅ message in `#inventory` (phones) or
   `#repairs` (part orders), falling back to `#notifications`. For a phone it names the ticket
-  (`🎫 TK-000012 … in #tasks`). Donors and part orders don't get their own ticket, but the engine still runs
+  (`🎫 TK-000012 … in #tasks`). Part orders don't get their own ticket, but the engine still runs
   because a new order or received stock can change what other phones are waiting for.
 - **Source kept.** The listing URL, a copy of what the listing said (they vanish once sold) and the price are stored
   against the item. The listing URL is also in the item's notes.
@@ -42,7 +42,7 @@ Up to `EXTENSION_PHOTOS_PER_LISTING` (6) photos are saved on the Pi in the `list
 `/data/listing_photos/<id>/01.jpg …`. They are deleted automatically (checked every 6 hours):
 
 - **Phone:** when it is sold (status `SOLD`, `SHIPPED` or `COMPLETE`) or `SCRAPPED`.
-- **Donor:** when it is torn down.
+- **Phone bought for parts:** when every working part has been pulled (status `HARVESTED`), as well as when it is sold.
 - **Parts order:** `EXTENSION_PART_PHOTO_DAYS` (30) days after it is received, or straight away if cancelled.
 
 Only the files go. The URL, listing text and price stay for good, so duplicate detection keeps working.
@@ -92,7 +92,23 @@ named faults. It was bought remotely, so it can't be repaired until it arrives a
 more. The test ticket lists the faults already noted (so you don't log them twice) and any accepted ones like Face ID. Once
 testing is done, known faults turn into the repair as before.
 
-Parts and Donor tabs have no profit estimate.
+The Part tab has no profit estimate.
+
+### Buy for parts
+
+If repairing and selling a listing isn't a good deal, the panel also judges it as a phone to **pull apart**. It counts
+every working part a phone has (logic board, screen, battery, cameras, charging port, speaker, earpiece, housing, back
+glass and so on), and checks how many are parts **your other phones are waiting for** (a repair line on the same exact
+model that isn't covered by stock, a placed order or another phone's parts). When **more than half** are wanted **and**
+what they save you beats what you'd pay, the verdict is **🔵 Buy for parts** and *Bought as* switches to **For parts**.
+The box shows the share of parts needed, what they save, the cost per working part (`total paid ÷ working parts`), the
+profit and the most you can pay. It never overrides a plan you chose yourself.
+
+- **iCloud / activation locked** has its own button (ticked for you when the listing says so). A locked phone can't be
+  sold whole, but every part except its board still counts. A network lock is *not* this: that phone works.
+- **Water / no power / board** phones can still be judged, but cautiously: the board isn't counted and the parts are
+  valued 25% lower (`harvest_board_fault_haircut_pct`).
+- Parts nobody needs count for £0 by default (`harvest_leftover_value_pct`).
 
 ### Settings (`/config`)
 
@@ -107,6 +123,10 @@ Parts and Donor tabs have no profit estimate.
 | `ebay_promoted_pct` | `0` | Promoted Listings rate, if you use it. |
 | `default_postage_cost` / `default_packaging_cost` | `2.98` / `1.00` | Your postage out and packaging (shared with the buy page). |
 | `min_profit_gbp` / `min_roi_pct` | `20` / `15` | Your minimums for the verdict and pay-up-to (shared with the buy page). |
+| `harvest_min_needed_pct` | `50` | Buy for parts needs **more than** this % of the working parts to be wanted. |
+| `harvest_leftover_value_pct` | `0` | What parts nobody needs are worth, as a % of their replacement price. |
+| `harvest_board_fault_haircut_pct` | `25` | A water / dead-board phone's parts are valued this much lower. |
+| `harvest_part_types` | the 12 main parts | Parts every phone is counted as having (a Face ID Module or Home Button is added by model). |
 
 The eBay figures are eBay UK's published phone rates when this was written. eBay changes them, and your own fee statement
 is the authority, so check them against it and adjust the settings. **The buy page still uses its older flat

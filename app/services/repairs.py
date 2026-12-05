@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.enums import FaultStatus, InventoryEventType, RepairPartLineStatus
 from app.models.inventory_models import Part, Phone, PhoneFault
-from app.models.repair_models import CostAllocation, Repair, RepairPart
+from app.models.repair_models import Repair, RepairPart
 from app.services.events import log_event
 from app.services.ids import next_internal_id
 from app.services.parts import find_compatible_available_parts

@@ -116,7 +116,7 @@ class ConditionGrade(Base, TimestampMixin):
 
 
 class WorkflowStatus(Base, TimestampMixin):
-    """Configurable status values per entity type (PHONE, PART, DONOR, REPAIR, ORDER, LISTING).
+    """Configurable status values per entity type (PHONE, PART, REPAIR, ORDER, LISTING).
 
     Business logic references well-known `code` values (see
     app.services.defaults) but admins may add/rename/deactivate statuses
@@ -127,7 +127,7 @@ class WorkflowStatus(Base, TimestampMixin):
     __table_args__ = (UniqueConstraint("entity_type", "code", name="uq_workflow_status"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    entity_type: Mapped[str] = mapped_column(String(20), nullable=False)  # PHONE|PART|DONOR|REPAIR|ORDER|LISTING
+    entity_type: Mapped[str] = mapped_column(String(20), nullable=False)  # PHONE|PART|REPAIR|ORDER|LISTING
     code: Mapped[str] = mapped_column(String(40), nullable=False)
     label: Mapped[Optional[str]] = mapped_column(String(80))
     sort_order: Mapped[int] = mapped_column(default=0)

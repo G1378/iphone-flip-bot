@@ -13,7 +13,6 @@ from app.bot.embeds import error_embed, part_embed, success_embed
 from app.bot.pagination import send_paginated
 from app.db import session_scope
 from app.models.enums import RepairPartLineStatus
-from app.services import allocation as allocation_service
 from app.services import config_service
 from app.services import parts as parts_service
 from app.services.part_failures import proven_tag
@@ -58,11 +57,7 @@ class PartsCog(commands.Cog):
             if not p:
                 await interaction.response.send_message(embed=error_embed(f"No part found with ID `{internal_id}`."), ephemeral=True)
                 return
-            history = await allocation_service.allocation_history(session, p)
             embed = part_embed(p)
-            if history:
-                lines = [f"£{h.allocated_amount} ({h.method.value}){' [current]' if h.is_current else ' [superseded]'}" for h in history]
-                embed.add_field(name="Allocation history", value="\n".join(lines)[:1024], inline=False)
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name="find-part", description="Find available parts for one exact model, e.g. 'screen' 'iPhone 13 Pro'")

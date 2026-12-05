@@ -295,7 +295,7 @@ async def test_a_suspiciously_cheap_phone_is_flagged(session):
 def test_fault_hints_read_the_listing_like_the_buy_page_does():
     h = le.fault_hints("iPhone 11 128GB cracked screen\nbattery health 74%")
     assert h["parts"] == ["Screen", "Battery"] and h["battery_health"] == 74 and h["board_reason"] is None and h["face_id"] is False
-    assert le.fault_hints("great phone, no cracks, battery health 91%") == {"parts": [], "board_reason": None, "face_id": False, "battery_health": 91}
+    assert le.fault_hints("great phone, no cracks, battery health 91%") == {"parts": [], "board_reason": None, "face_id": False, "battery_health": 91, "locked": False}
     assert le.fault_hints("iPhone 12 water damaged")["board_reason"]
     assert le.fault_hints("")["parts"] == []
     assert le.fault_hints("iPhone 13 cracked")["parts"] == ["Screen"]
@@ -370,7 +370,7 @@ async def test_the_estimate_is_saved_with_the_purchase_and_noted_on_the_phone(se
     from app.models.import_models import ListingImport
     row = (await session.execute(select(ListingImport))).scalar_one()
     est = row.snapshot["estimate"]
-    assert est["inputs"] == {"channel": "vinted", "faults": ["Screen"], "board_fault": False, "face_id_broken": False, "battery_health": None}
+    assert est["inputs"] == {"channel": "vinted", "faults": ["Screen"], "board_fault": False, "face_id_broken": False, "battery_health": None, "locked": False}
     assert est["profit"] == r.estimate["profit"] == "80.52"           # 450 - 3.98 (Vinted: no fee) - 305 - 60.50
     assert est["selling_costs"]["channel"] == "vinted" and est["repair"]["parts"] == ["Screen"]
 
@@ -385,10 +385,9 @@ async def test_an_estimate_that_cannot_be_worked_out_never_stops_the_purchase(se
     assert phone.internal_id.startswith("IP-") and "Estimate at purchase" not in phone.notes and r.estimate is None
 
 
-async def test_parts_and_donors_have_no_estimate_and_no_faults(session, actor_id):
-    d = await li.import_listing(session, await req(session, kind="DONOR", faults=["Screen"], battery_health=50), actor_id)
+async def test_parts_orders_have_no_estimate_and_no_faults(session, actor_id):
     p = await li.import_listing(session, await req(session, kind="PART", url="https://www.ebay.co.uk/itm/315784412345", part_type="Battery", faults=["Screen"]), actor_id)
-    assert d.estimate is None and p.estimate is None and d.faults_logged == [] == p.faults_logged
+    assert p.estimate is None and p.faults_logged == []
     assert (await session.execute(select(func.count(PhoneFault.id)))).scalar_one() == 0
 
 
@@ -454,7 +453,7 @@ async def test_the_estimate_endpoint_refuses_bad_input_readably(eb_client, sessi
 async def test_analyse_and_catalog_carry_what_the_panel_needs(eb_client):
     a = await (await eb_client.post("/ext/v1/analyse", headers=AUTH, json={"url": VINTED, "title": "iPhone 13 Pro 256GB cracked screen",
                                                                             "description": "Battery health 74%"})).json()
-    assert a["fault_hints"] == {"parts": ["Screen", "Battery"], "board_reason": None, "face_id": False, "battery_health": 74}
+    assert a["fault_hints"] == {"parts": ["Screen", "Battery"], "board_reason": None, "face_id": False, "battery_health": 74, "locked": False}
     c = await (await eb_client.get("/ext/v1/catalog", headers=AUTH)).json()
     assert c["fault_parts"][:3] == ["Screen", "Back Glass", "Battery"] and c["battery_below"] == 80
     assert (c["face_id_pct"], c["sell_margin_pct"]) == ("30", "10")
@@ -618,7 +617,7 @@ async def test_your_own_sell_value_is_not_cut_again_for_face_id(session):
 
 
 def test_face_id_is_read_from_the_listing_separately_from_a_gamble():
-    assert le.fault_hints("iPhone 13 128GB, Face ID not working") == {"parts": [], "board_reason": None, "face_id": True, "battery_health": None}
+    assert le.fault_hints("iPhone 13 128GB, Face ID not working") == {"parts": [], "board_reason": None, "face_id": True, "battery_health": None, "locked": False}
     both = le.fault_hints("water damaged and the face id is broken")
     assert both["face_id"] is True and both["board_reason"] is not None and "Face ID" not in both["board_reason"]
     assert le.fault_hints("only water damage")["face_id"] is False

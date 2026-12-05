@@ -12,23 +12,26 @@ from app.services.listing_imports import ImportResult
 
 logger = logging.getLogger(__name__)
 
-# Which channel each kind of import is announced in (the same channels /buy, /donor and /order live in).
-CHANNEL_FOR_KIND = {"PHONE": "inventory", "DONOR": "donors-parts", "PART": "repairs"}
+# Which channel each kind of import is announced in (the same channels /buy and /order live in).
+CHANNEL_FOR_KIND = {"PHONE": "inventory", "PART": "repairs"}
 
 
 def import_embed(result: ImportResult) -> discord.Embed:
-    kind_title = {"PHONE": "Phone", "DONOR": "Donor phone", "PART": "Parts order"}[result.kind]
+    kind_title = {"PHONE": "Phone", "PART": "Parts order"}[result.kind]
     e = discord.Embed(title=f"✅ {kind_title} bought via browser: {result.internal_id}", colour=discord.Colour.green(),
                       description=f"**{result.label}**")
     e.add_field(name="Paid" if result.kind != "PART" else "Total (inc. postage)", value=f"£{result.total_paid}", inline=True)
     e.add_field(name="From", value=result.site_label, inline=True)
     if result.kind == "PHONE":
-        e.add_field(name="Type", value="Repair" if result.acquisition == "REPAIR" else "Resale", inline=True)
+        e.add_field(name="Plan", value={"REPAIR": "Repair, then sell", "PARTS": "Buy for parts"}.get(result.acquisition, "Resale"), inline=True)
         if result.estimate and result.estimate.get("profit") is not None:
             est = result.estimate
-            icon = {"good": "🟢", "thin": "🟠", "loss": "🔴", "gamble": "🎲"}.get(est["verdict"], "⚪")
+            icon = {"good": "🟢", "thin": "🟠", "loss": "🔴", "gamble": "🎲", "parts": "🔵", "locked": "🔒"}.get(est["verdict"], "⚪")
             roi = f" · ROI {est['roi_pct']}%" if est.get("roi_pct") is not None else ""
             e.add_field(name="Est. profit", value=f"{icon} {listing_estimate.signed_money(est['profit'])}{roi}\nsells £{est['sell_value']['amount']} · repair £{est['repair']['total']}", inline=True)
+        pp = (result.estimate or {}).get("parts_plan")
+        if result.acquisition == "PARTS" and pp:
+            e.add_field(name="🔵 Parts plan", value=f"{pp['needed']} of {pp['working']} working parts needed elsewhere · worth £{pp['value']} vs £{pp['total_cost']} paid ({listing_estimate.signed_money(pp['profit'])})\nTest it, then `/harvest-mark {result.internal_id}`.", inline=False)
         if result.faults_logged:
             e.add_field(name="🔧 Faults logged", value=", ".join(result.faults_logged)[:500], inline=True)
         if result.ticket:
@@ -36,8 +39,6 @@ def import_embed(result: ImportResult) -> discord.Embed:
             e.add_field(name="🎫 Ticket", value=f"`{result.ticket['id']}` {result.ticket['title']}{where}", inline=False)
         else:
             e.add_field(name="🎫 Ticket", value="Not opened yet: the ticket engine will create it within a minute.", inline=False)
-    elif result.kind == "DONOR":
-        e.add_field(name="Next", value=f"`/teardown` when it arrives (`{result.internal_id}`)", inline=True)
     elif result.received:
         e.add_field(name="Stock", value="Received: " + ", ".join(f"`{p}`" for p in result.part_ids[:10]), inline=False)
     else:

@@ -2,8 +2,7 @@
 Fixed enums.
 
 Statuses that the business owner should be able to configure from Discord
-(phone status, part status, repair status, order status, listing status,
-donor status) are deliberately NOT Python enums - they are rows in the
+(phone status, part status, repair status, order status, listing status) are deliberately NOT Python enums - they are rows in the
 `workflow_status` table (see config_models.WorkflowStatus) so they can be
 renamed/added/removed without a code change or migration.
 
@@ -17,9 +16,11 @@ import enum
 
 
 class AcquisitionType(str, enum.Enum):
-    RESALE = "RESALE"
-    REPAIR = "REPAIR"
-    DONOR = "DONOR"
+    """The plan for a phone. It can be changed at any time; there is no separate 'donor' kind of phone:
+    any phone can be pulled apart and its working parts used in other phones (see services/harvest.py)."""
+    RESALE = "RESALE"      # sell it as it is
+    REPAIR = "REPAIR"      # fix it, then sell it
+    PARTS = "PARTS"        # buy it for its parts (more than half are needed elsewhere)
 
 
 class LockStatus(str, enum.Enum):
@@ -29,7 +30,7 @@ class LockStatus(str, enum.Enum):
 
 
 class PartSourceType(str, enum.Enum):
-    DONOR = "DONOR"
+    HARVESTED = "HARVESTED"   # pulled out of a phone you own (its cost is that phone's cost / its working parts)
     PURCHASED = "PURCHASED"
     EXISTING_STOCK = "EXISTING_STOCK"
     OTHER = "OTHER"
@@ -40,11 +41,6 @@ class TestOutcome(str, enum.Enum):
     FAIL = "FAIL"
     NOT_TESTED = "NOT_TESTED"
     NOT_APPLICABLE = "NOT_APPLICABLE"
-
-
-class AllocationMethod(str, enum.Enum):
-    MANUAL = "MANUAL"
-    PRO_RATA = "PRO_RATA"
 
 
 class RepairPartLineStatus(str, enum.Enum):
@@ -85,7 +81,6 @@ class PriceDataSource(str, enum.Enum):
 
 class EntityType(str, enum.Enum):
     PHONE = "PHONE"
-    DONOR = "DONOR"
     PART = "PART"
     REPAIR = "REPAIR"
     ORDER = "ORDER"
@@ -102,8 +97,9 @@ class InventoryEventType(str, enum.Enum):
     PHONE_MOVED = "PHONE_MOVED"
     PHONE_TESTED = "PHONE_TESTED"
     PHONE_FAULT_LOGGED = "PHONE_FAULT_LOGGED"
-    DONOR_PURCHASED = "DONOR_PURCHASED"
-    DONOR_DISMANTLED = "DONOR_DISMANTLED"
+    PHONE_MARKED_FOR_PARTS = "PHONE_MARKED_FOR_PARTS"
+    PHONE_HARVESTED = "PHONE_HARVESTED"
+    PART_HARVESTED = "PART_HARVESTED"
     PART_CREATED = "PART_CREATED"
     PART_ALLOCATED_COST = "PART_ALLOCATED_COST"
     PART_RESERVED = "PART_RESERVED"

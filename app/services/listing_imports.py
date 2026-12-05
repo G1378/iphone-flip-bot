@@ -1,11 +1,11 @@
 """Importing a marketplace listing into inventory (what the browser extension's "Bought" button does).
 
 The extension sends what it scraped plus whatever you corrected in its panel; this module turns that into the
-same records `/buy`, `/donor` and `/order` create, by calling the same services, so an imported phone is
+same records `/buy` and `/order` create, by calling the same services, so an imported phone is
 indistinguishable from one bought in Discord (same ids, same status, same audit trail). On top of that it adds:
 
   * a stable identity for a listing (`normalise_listing_url`) so the same listing can't be imported twice,
-  * a best-guess for the form (`suggest`): model, storage, colour, resale/repair, phone/part/donor,
+  * a best-guess for the form (`suggest`): model, storage, colour, resale/repair, phone/part,
   * a record of where each item came from (`ListingImport`), including the URL and a copy of the listing text,
   * closing the matching buy-page deal card, if the listing was one.
 
@@ -31,13 +31,12 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.models.commerce_models import Order, OrderLine
 from app.models.config_models import PartTypeConfig, PhoneModelConfig
-from app.models.enums import AcquisitionType, DealStatus, FaultStatus, InventoryEventType
+from app.models.enums import AcquisitionType, DealStatus, FaultStatus, InventoryEventType, LockStatus
 from app.models.import_models import ListingImport
 from app.models.inventory_models import Phone
 from app.models.pricing_models import DealAlert
 from app.models.task_models import OPEN_TASK_STATUSES, Task
 from app.services import config_service, deal_queue, listing_estimate
-from app.services import donors as donors_service
 from app.services import orders as orders_service
 from app.services import phones as phones_service
 from app.services.events import log_event
@@ -142,7 +141,7 @@ _FAULTY = [r"\bspares?\b", r"\brepairs?\b", r"\bfaulty\b", r"\bbroken\b", r"\bcr
            r"\bshattered\b", r"\bnot working\b", r"\b(?:doesn'?t|does not|won'?t|will not|wont) (?:work|turn on|charge|power)\b",
            r"\bno power\b", r"\bdead\b", r"\bwater damage\b", r"\bliquid damage\b", r"\bfault\b",
            r"\bbad (?:battery|screen|board)\b", r"\bno (?:face id|touch id|signal|service)\b", r"\bnot turning on\b"]
-_DONOR = [r"\bfor parts\b", r"\bparts only\b", r"\bspares only\b", r"\bdonor\b", r"\bdead board\b"]
+_FOR_PARTS = [r"\bfor parts\b", r"\bparts only\b", r"\bspares only\b", r"\bdonor\b", r"\bdead board\b"]
 _LOCK = [r"\bicloud (?:locked|lock)\b", r"\bactivation lock\b", r"\bfind my (?:iphone )?(?:is )?on\b", r"\bmdm\b",
          r"\bblacklist(?:ed)?\b", r"\bnetwork locked\b", r"\bsim locked\b", r"\bcarrier locked\b", r"\bpasscode locked\b"]
 _NEGATION_BEFORE = re.compile(r"\b(?:no|not|without|never|zero|isn'?t|aren'?t)\s+(?:\w+\s+)?$")
@@ -197,8 +196,8 @@ def _hits(patterns: list[str], text: str) -> list[str]:
 
 @dataclass
 class Suggestion:
-    kind: str = "PHONE"                  # PHONE | PART | DONOR
-    acquisition: str = "RESALE"          # RESALE | REPAIR (phones)
+    kind: str = "PHONE"                  # PHONE | PART
+    acquisition: str = "RESALE"          # RESALE | REPAIR | PARTS (phones)
     phone_model_id: Optional[int] = None
     model: Optional[str] = None
     storage: Optional[str] = None
@@ -299,7 +298,7 @@ async def suggest(session: AsyncSession, title: str, description: str = "") -> S
     else:
         s.storage = _match_storage(title, [])
 
-    # Phone, part or donor?
+    # Phone or part?
     title_low = (title or "").lower()
     cleaned = _NOT_A_PART.sub(" ", title_low)
     part_type = next((name for name, pat in _PART_TYPES if re.search(pat, cleaned)), None)
@@ -307,10 +306,9 @@ async def suggest(session: AsyncSession, title: str, description: str = "") -> S
     if part_type and (not has_storage and not _PHONE_WORDS.search(title_low) or (_REPLACEMENT.search(title_low) and not _PHONE_WORDS.search(title_low))):
         s.kind, s.part_type = "PART", part_type
         return s
-    if _hits(_DONOR, title):
-        s.kind, s.acquisition = "DONOR", "REPAIR"
-        s.flags.append("Sounds like a phone sold for parts: bought as a donor")
-        return s
+    if _hits(_FOR_PARTS, title):
+        s.acquisition = "REPAIR"
+        s.flags.append("Sold for parts: the panel says whether it's worth buying to pull apart for parts you need")
     if _hits(_FAULTY, text):
         s.acquisition = "REPAIR"
         s.flags.append("Listing mentions a fault: set to Repair")
@@ -323,7 +321,7 @@ async def suggest(session: AsyncSession, title: str, description: str = "") -> S
 class ImportRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    kind: Literal["PHONE", "DONOR", "PART"]
+    kind: Literal["PHONE", "PART"]
     url: str = Field(min_length=8, max_length=1000)
     title: str = Field(default="", max_length=300)
     description: str = Field(default="", max_length=6000)
@@ -332,10 +330,10 @@ class ImportRequest(BaseModel):
     storage: Optional[str] = Field(default=None, max_length=20)
     colour: Optional[str] = Field(default=None, max_length=40)
     imei: Optional[str] = Field(default=None, max_length=30)
-    acquisition: Literal["RESALE", "REPAIR"] = "RESALE"
+    acquisition: Literal["RESALE", "REPAIR", "PARTS"] = "RESALE"      # the plan: sell as is | repair then sell | pull apart
     part_type: Optional[str] = Field(default=None, max_length=80)
     quantity: int = Field(default=1, ge=1, le=100)
-    price: Decimal = Field(ge=0, le=100000)        # phone/donor: item price; part: price EACH
+    price: Decimal = Field(ge=0, le=100000)        # phone: item price; part: price EACH
     postage: Decimal = Field(default=Decimal("0"), ge=0, le=10000)
     received: bool = False                          # parts only: already in your hands
     notes: Optional[str] = Field(default=None, max_length=1000)
@@ -350,6 +348,7 @@ class ImportRequest(BaseModel):
     faults: list[str] = Field(default_factory=list, max_length=12)           # parts that need replacing (Screen, Battery ...)
     board_fault: bool = False                                                # water / no power / board: can't be priced
     face_id_broken: bool = False                                             # can't be repaired: recorded as accepted, sells for less
+    locked: bool = False                                                     # iCloud / activation locked: board is no use, parts still are
     battery_health: Optional[int] = Field(default=None, ge=0, le=100)
     battery_na: bool = False
 
@@ -363,7 +362,7 @@ class ImportRequest(BaseModel):
 class ImportResult:
     import_id: int
     kind: str
-    internal_id: str                 # IP-… / DF-… / PO-…
+    internal_id: str                 # IP-… / PO-…
     label: str                       # "iPhone 13 Pro 256GB Sierra Blue" / "2× Battery for iPhone 11"
     site: str
     site_label: str
@@ -552,9 +551,9 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
                 phone_model_id=model.id, storage=req.storage, price=req.price, postage=req.postage,
                 sell_channel=req.sell_channel, sell_value=req.sell_value, faults=req.faults, board_fault=req.board_fault,
                 face_id_broken=req.face_id_broken, battery_health=req.battery_health, battery_na=req.battery_na,
-                repair_cost=req.repair_cost))
+                locked=req.locked, repair_cost=req.repair_cost))
             snapshot["estimate"] = {**est, "inputs": {"channel": req.sell_channel, "faults": req.faults, "board_fault": req.board_fault,
-                                                       "face_id_broken": req.face_id_broken, "battery_health": req.battery_health}}
+                                                       "face_id_broken": req.face_id_broken, "battery_health": req.battery_health, "locked": req.locked}}
         except Exception:  # noqa: BLE001
             logger.exception("Profit estimate failed for %s; importing without it", req.url)
     row = ListingImport(listing_key=await _free_key(session, key) if existing else key, site=label, url=req.url[:1000],
@@ -572,7 +571,7 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
                           url=req.url, title=req.title, total_paid=total_paid, photo_urls=photos)
 
     if req.kind == "PHONE":
-        acq = AcquisitionType.REPAIR if req.acquisition == "REPAIR" else AcquisitionType.RESALE
+        acq = {"REPAIR": AcquisitionType.REPAIR, "PARTS": AcquisitionType.PARTS}.get(req.acquisition, AcquisitionType.RESALE)
         extra = [f"Fault: {req.fault}"] if req.fault else []
         if est is not None:
             extra.append(listing_estimate.summary_line(est))
@@ -586,14 +585,6 @@ async def import_listing(session: AsyncSession, req: ImportRequest, actor_discor
         result.estimate = est
         result.faults_logged = await _record_faults(session, phone, req, actor_discord_id)
         result.closed_deal_id = await _close_matching_deal(session, key, phone, actor_discord_id, total_paid)
-
-    elif req.kind == "DONOR":
-        donor = await donors_service.buy_donor(session, donors_service.BuyDonorInput(
-            manufacturer=model.manufacturer, model=model.model, variant=model.variant, storage=storage, colour=colour,
-            purchase_price=total_paid, purchase_date=dt.date.today(), seller_source=label,
-            fault_description=req.fault or None, notes=_notes(label, req, []), location_code=None), actor_discord_id)
-        row.entity_type, row.entity_id = "DONOR", donor.internal_id
-        result.internal_id, result.label, result.acquisition = donor.internal_id, donor.display_name(), "DONOR"
 
     else:  # PART: an order, exactly as /order makes one. It becomes stock when you /receive it.
         part_type = await config_service.get_or_create_part_type(session, req.part_type.strip())
@@ -648,6 +639,11 @@ async def _record_faults(session: AsyncSession, phone: Phone, req: ImportRequest
             description = f"{part} needs replacing (spotted in the listing)"
         await phones_service.add_fault(session, phone, description, actor,
                                        required_part_type_id=part_type.id if part_type else None)
+    if req.locked:
+        phone.lock_status = LockStatus.LOCKED
+        fault = await phones_service.add_fault(session, phone, "Locked (iCloud / activation): the board can't be used", actor)
+        fault.status = FaultStatus.WONT_FIX
+        fault.resolved_at = dt.datetime.now(dt.timezone.utc)
     if req.board_fault:
         await phones_service.add_fault(session, phone, listing_estimate.BOARD_FAULT_LABEL, actor)
     if req.face_id_broken:
@@ -657,7 +653,7 @@ async def _record_faults(session: AsyncSession, phone: Phone, req: ImportRequest
         fault.status = FaultStatus.WONT_FIX
         fault.resolved_at = dt.datetime.now(dt.timezone.utc)
     await session.flush()
-    return parts + (["Water / no power / board"] if req.board_fault else []) + (["Face ID (not repairable)"] if req.face_id_broken else [])
+    return parts + (["Locked (iCloud / activation)"] if req.locked else []) + (["Water / no power / board"] if req.board_fault else []) + (["Face ID (not repairable)"] if req.face_id_broken else [])
 
 
 async def record_photos(session: AsyncSession, import_id: int, files: list[str]) -> None:

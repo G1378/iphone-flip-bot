@@ -1,4 +1,4 @@
-"""Dropdown wizard for buying a phone / donor: series -> model -> storage -> colour -> details.
+"""Dropdown wizard for buying a phone: series -> model -> storage -> colour -> details.
 
 Every choice is a dropdown filled from the catalogue, so storage and colour only ever offer what that model
 actually came in. (discord.py 2.4 has no dropdowns inside modals, so the dropdown steps are a message and the

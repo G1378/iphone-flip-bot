@@ -17,17 +17,14 @@ PHONE_STATUSES = [
     ("TESTED", "Tested", False),
     ("REPAIR_REQUIRED", "Repair Required", False),
     ("AWAITING_PARTS", "Awaiting Parts", False),
+    ("FOR_PARTS", "Marked For Parts", False),
     ("READY_FOR_LISTING", "Ready For Listing", False),
     ("LISTED", "Listed", False),
     ("SOLD", "Sold", False),
     ("SHIPPED", "Shipped", False),
     ("COMPLETE", "Complete", True),
     ("SCRAPPED", "Scrapped", True),
-]
-
-DONOR_STATUSES = [
-    ("AWAITING_TEARDOWN", "Awaiting Teardown", False),
-    ("TORN_DOWN", "Torn Down", True),
+    ("HARVESTED", "Harvested", True),
 ]
 
 PART_STATUSES = [
@@ -197,4 +194,16 @@ DEFAULT_BUSINESS_SETTINGS = [
     ("ebay_per_order_fee_small", "0.30", "number", "Browser extension: eBay per-order fee (GBP) on orders of GBP 10 or less"),
     ("ebay_per_order_fee", "0.40", "number", "Browser extension: eBay per-order fee (GBP) on orders over GBP 10"),
     ("ebay_promoted_pct", "0", "number", "Browser extension: Promoted Listings ad rate % you pay on sales (0 if you don't use it)"),
+    # ---- harvesting phones for parts (docs/HARVEST.md). Same defaults in code (services/harvest.py).
+    ("harvest_part_types", "Logic Board, Screen, Battery, Rear Camera, Front Camera, Charging Port / Flex, Speaker, Earpiece, Vibration Motor, SIM Tray, Housing, Back Glass", "string",
+     "Parts every phone is counted as having when its cost is split for parts (a Face ID Module or Home Button is added by model). Names must be part types"),
+    ("harvest_min_needed_pct", "50", "number",
+     "Recommend buying / harvesting a phone for parts only when MORE than this % of its working parts are needed by phones you already own"),
+    ("harvest_leftover_value_pct", "0", "number",
+     "What the parts you DON'T need are worth, as a % of their replacement price, when judging a buy-for-parts (0 = nothing, the cautious choice)"),
+    ("harvest_board_fault_haircut_pct", "25", "number",
+     "A water-damaged / dead-board phone's parts are valued this % lower in the buy-for-parts check (they may be corroded)"),
+    ("harvest_sell_after_days", "30", "number",
+     "A harvested or still-in-phone part nobody needs is flagged to sell after this many days (0 = never flag)"),
 ]
+

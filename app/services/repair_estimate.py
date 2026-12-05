@@ -49,6 +49,12 @@ BUILTIN_PART_COSTS: dict[str, Decimal] = {
     "speaker": Decimal("15"),
     "housing": Decimal("35"),
     "home button": Decimal("20"),
+    # Parts that are only ever priced when a phone is judged for its parts (services/harvest.py).
+    "logic board": Decimal("70"),
+    "face id module": Decimal("45"),
+    "earpiece": Decimal("8"),
+    "vibration motor": Decimal("8"),
+    "sim tray": Decimal("5"),
 }
 
 BATTERY_SERVICE_BELOW = 80   # battery health % under which a battery is treated as a needed repair
@@ -206,7 +212,7 @@ async def load_settings(session: AsyncSession) -> RepairSettings:
 async def own_part_cost(session: AsyncSession, part_name: str, phone_model_id: int,
                          settings: Optional[RepairSettings] = None) -> Optional[tuple[Decimal, int]]:
     """Average of the last 10 prices YOU paid for this part type for exactly this model.
-    Donor parts are excluded: their cost is an allocation, not what a replacement costs to buy."""
+    Harvested parts are excluded: their cost is a share of a phone's cost, not what a replacement costs to buy."""
     key = (part_name.lower(), phone_model_id)
     if settings is not None and key in settings.own_cost_cache:
         return settings.own_cost_cache[key]
@@ -256,6 +262,20 @@ async def estimate_repair(session: AsyncSession, phone_model: PhoneModelConfig, 
                               parts=[], is_flat_assumption=True, battery_health=faults.battery_health)
 
     return await price_parts(session, phone_model, faults.parts, flat_fallback, settings, battery_health=faults.battery_health)
+
+
+async def replacement_price(session: AsyncSession, part_name: str, phone_model_id: int, flat_fallback: Decimal,
+                            settings: Optional[RepairSettings] = None) -> tuple[Decimal, str]:
+    """What it would cost you to BUY this part for this model: your own average (last 10 buys) -> your defaults ->
+    the built-in placeholder -> the flat fallback. No contingency or labour: this is the price you avoid paying
+    when a part comes out of a phone you already own."""
+    settings = settings or await load_settings(session)
+    own = await own_part_cost(session, part_name, phone_model_id, settings)
+    if own:
+        return own[0], f"your avg of {own[1]} buy{'s' if own[1] != 1 else ''}"
+    if part_name.lower() in settings.defaults:
+        return settings.defaults[part_name.lower()], "default"
+    return flat_fallback, "flat assumption"
 
 
 async def price_parts(session: AsyncSession, phone_model: PhoneModelConfig, parts: list[str], flat_fallback: Decimal,

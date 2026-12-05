@@ -143,7 +143,7 @@ class SaleProfitBreakdown(Base, TimestampMixin):
     sale_id: Mapped[int] = mapped_column(ForeignKey("sales.id"), unique=True, nullable=False)
 
     purchase_cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
-    donor_allocated_cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
+    harvested_part_cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     purchased_part_cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     repair_labour_cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
     external_repair_cost: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=0)
@@ -175,11 +175,9 @@ class Expense(Base, TimestampMixin):
     description: Mapped[Optional[str]] = mapped_column(String(300))
 
     phone_id: Mapped[Optional[int]] = mapped_column(ForeignKey("phones.id"))
-    donor_id: Mapped[Optional[int]] = mapped_column(ForeignKey("donors.id"))
 
     incurred_at: Mapped[dt.date] = mapped_column(nullable=False)
     created_by_discord_id: Mapped[Optional[int]] = mapped_column(BigInteger)
 
     category: Mapped["ExpenseCategory"] = relationship(lazy="selectin")
     phone: Mapped[Optional["Phone"]] = relationship(lazy="selectin")
-    donor: Mapped[Optional["Donor"]] = relationship(lazy="selectin")

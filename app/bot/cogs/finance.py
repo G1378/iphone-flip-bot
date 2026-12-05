@@ -52,10 +52,10 @@ class FinanceCog(commands.Cog):
             stock = await finance_service.stock_value(session)
 
             from app.services.phones import list_stock
-            from app.services.donors import list_donors
+            from app.services.harvest import marked_phones
             from app.services.orders import parts_needed
             awaiting_parts = len(await list_stock(session, status="AWAITING_PARTS"))
-            donors_awaiting = len(await list_donors(session, status="AWAITING_TEARDOWN"))
+            for_parts = len(await marked_phones(session))
             needed = await parts_needed(session)
             currency_symbol = await config_service.get_setting(session, "currency_symbol", "£")
 
@@ -68,12 +68,12 @@ class FinanceCog(commands.Cog):
         e.add_field(name="Phones purchased", value=str(r.phones_purchased), inline=True)
         e.add_field(name="Avg profit/phone", value=f"{currency_symbol}{r.avg_profit_per_phone}", inline=True)
         e.add_field(name="Phones awaiting parts", value=str(awaiting_parts), inline=True)
-        e.add_field(name="Donors awaiting teardown", value=str(donors_awaiting), inline=True)
+        e.add_field(name="Phones marked for parts", value=str(for_parts), inline=True)
         if needed:
             order_needed = [n for n in needed if n.to_order_qty > 0]
             if order_needed:
                 e.add_field(name="Parts to order", value="\n".join(f"{n.label} × {n.to_order_qty}" for n in order_needed[:10]), inline=False)
-        e.add_field(name="Current stock value (phones+parts+donors)", value=f"{currency_symbol}{stock['total']}", inline=False)
+        e.add_field(name="Current stock value (phones+parts)", value=f"{currency_symbol}{stock['total']}", inline=False)
         await interaction.response.send_message(embed=e)
 
     @app_commands.command(name="stock-value", description="Total value of current inventory")
@@ -84,7 +84,7 @@ class FinanceCog(commands.Cog):
         e = discord.Embed(title="💰 Stock value", colour=discord.Colour.blue())
         e.add_field(name="Phones", value=f"£{stock['phones']}", inline=True)
         e.add_field(name="Parts", value=f"£{stock['parts']}", inline=True)
-        e.add_field(name="Donors awaiting teardown", value=f"£{stock['donors_awaiting_teardown']}", inline=True)
+        e.add_field(name="Parts still inside phones", value=f"£{stock['inside_phones_for_parts']}", inline=True)
         e.add_field(name="Total", value=f"**£{stock['total']}**", inline=False)
         await interaction.response.send_message(embed=e)
 

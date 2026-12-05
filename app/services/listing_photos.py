@@ -5,7 +5,7 @@ turns up not as described. Why delete them: they're only useful while you can st
 
 Lifetime (the rule is per item, not per listing):
   * a phone's photos are kept until that phone is sold (SOLD / SHIPPED / COMPLETE) or scrapped,
-  * a donor's photos until it's torn down,
+  * a phone marked for parts: when its last part has been pulled (status HARVESTED),
   * a parts order's photos for EXTENSION_PART_PHOTO_DAYS after the order is received (or until it's cancelled).
 
 Only the files go. The `ListingImport` row (URL, listing text, price) stays for good, so the same listing is
@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.commerce_models import Order, Sale
 from app.models.import_models import ListingImport
-from app.models.inventory_models import Donor, Phone
+from app.models.inventory_models import Phone
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ MAX_REDIRECTS = 3
 _EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
         "image/avif": "avif", "image/heic": "heic"}
 _ID = re.compile(r"^[A-Z]{2}-\d{6,}$")
-PHONE_DONE = ("SOLD", "SHIPPED", "COMPLETE", "SCRAPPED")
+PHONE_DONE = ("SOLD", "SHIPPED", "COMPLETE", "SCRAPPED", "HARVESTED")
 
 
 def photo_root() -> Path:
@@ -138,9 +138,6 @@ async def _photos_no_longer_needed(session: AsyncSession, row: ListingImport, to
             return True
         sold = (await session.execute(select(Sale.id).where(Sale.phone_id == phone.id).limit(1))).first()
         return sold is not None
-    if row.entity_type == "DONOR":
-        donor = (await session.execute(select(Donor).where(Donor.internal_id == row.entity_id))).scalar_one_or_none()
-        return donor is not None and donor.current_status == "TORN_DOWN"
     if row.entity_type == "ORDER":
         order = (await session.execute(select(Order).where(Order.internal_id == row.entity_id))).scalar_one_or_none()
         if order is None:

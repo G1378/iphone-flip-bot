@@ -25,7 +25,7 @@ async def _make_repaired_phone(session, actor_id, today, purchase_price="250.00"
     rp = repair.parts[0]
 
     part_data = parts.CreatePartInput(
-        part_type_name="Screen", source_type=PartSourceType.DONOR, cost=Decimal(part_cost),
+        part_type_name="Screen", source_type=PartSourceType.HARVESTED, cost=Decimal(part_cost),
         testing_status=TestOutcome.PASS, compatible_model_ids=[await model_id(session, "iPhone 13 Pro")],
     )
     part = await parts.create_part(session, part_data, actor_id)
@@ -43,7 +43,7 @@ async def test_true_cost_breakdown_includes_purchase_and_installed_part(session,
     breakdown = await finance.compute_true_cost(session, phone)
 
     assert breakdown.purchase_cost == Decimal("250.00")
-    assert breakdown.donor_allocated_cost == Decimal("70.00")
+    assert breakdown.harvested_part_cost == Decimal("70.00")
     assert breakdown.purchased_part_cost == Decimal("0")
     assert breakdown.total == Decimal("320.00")
 
@@ -81,7 +81,7 @@ async def test_record_sale_creates_reproducible_profit_snapshot(session, actor_i
     breakdown = await finance.get_sale_breakdown(session, sale)
     assert breakdown is not None
     assert breakdown.purchase_cost == Decimal("250.00")
-    assert breakdown.donor_allocated_cost == Decimal("70.00")
+    assert breakdown.harvested_part_cost == Decimal("70.00")
     assert breakdown.sale_revenue == Decimal("399.00")
     assert breakdown.ebay_fees == Decimal("55.00")
     # total_cost = 250 + 70 + 6 (postage) + 1 (packaging) + 55 (fees) = 382

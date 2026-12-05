@@ -159,6 +159,8 @@ def _line_actions(sit: Situation, ctx: Context) -> list[ActionSpec]:
         if not units:
             continue
         unit = units[0]  # a line fits one part at a time
+        if unit.kind == "HARVEST":
+            continue   # it's inside a phone marked for parts: pull it first (`/harvest-pull`), then it's in stock
         if unit.kind == "RESERVED":
             fit.append(ActionSpec("fit", rp.id, _clip(f"🔧 Fitted: {name} ({unit.part.internal_id})"), "success", "line"))
         elif unit.kind == "IN_STOCK":

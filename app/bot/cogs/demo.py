@@ -44,7 +44,7 @@ class DemoCog(commands.Cog):
             confirm_label="Yes, populate demo data",
         )
         await interaction.response.send_message(
-            "This will create example phones, donors, parts, repairs, listings and sales in the database. Continue?",
+            "This will create example phones, parts, repairs, listings and sales in the database. Continue?",
             view=view, ephemeral=True,
         )
 

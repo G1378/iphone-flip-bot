@@ -113,9 +113,9 @@ async def test_history_for_a_different_model_does_not_leak_in(session, actor_id)
 
 
 @pytest.mark.asyncio
-async def test_donor_parts_do_not_count_as_what_a_replacement_costs(session, actor_id):
+async def test_harvested_parts_do_not_count_as_what_a_replacement_costs(session, actor_id):
     pm = await _model(session)
-    await _own_part(session, actor_id, "Screen", "3.00", pm, source=PartSourceType.DONOR)   # an allocation, not a price
+    await _own_part(session, actor_id, "Screen", "3.00", pm, source=PartSourceType.HARVESTED)   # an allocation, not a price
     est = await re_.estimate_repair(session, pm, "cracked screen", FLAT)
     assert "default" in est.basis
 

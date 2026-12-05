@@ -56,26 +56,13 @@ def phone_embed(phone, faults=None, test_summary=None) -> discord.Embed:
     return e
 
 
-def donor_embed(donor, recovered_count: int = 0, discarded_count: int = 0) -> discord.Embed:
-    e = discord.Embed(title=f"{donor.internal_id} — {donor.display_name()}", colour=BRAND_COLOUR)
-    e.add_field(name="Status", value=donor.current_status, inline=True)
-    e.add_field(name="Purchase price", value=f"£{donor.purchase_price}", inline=True)
-    e.add_field(name="Purchase date", value=str(donor.purchase_date or "—"), inline=True)
-    if donor.fault_description:
-        e.add_field(name="Fault", value=donor.fault_description, inline=False)
-    if donor.current_status == "TORN_DOWN":
-        e.add_field(name="Parts recovered", value=str(recovered_count), inline=True)
-        e.add_field(name="Parts discarded", value=str(discarded_count), inline=True)
-    return e
-
-
 def part_embed(part) -> discord.Embed:
     e = discord.Embed(title=f"{part.internal_id} — {part.part_type.name}", colour=BRAND_COLOUR)
     e.add_field(name="Fits", value=part.model_label(), inline=True)
     e.add_field(name="Status", value=part.status, inline=True)
     e.add_field(name="Source", value=part.source_type.value, inline=True)
-    if part.source_donor:
-        e.add_field(name="Donor", value=part.source_donor.internal_id, inline=True)
+    if part.source_phone:
+        e.add_field(name="Pulled from", value=part.source_phone.internal_id, inline=True)
     e.add_field(name="Cost", value=f"£{part.cost}", inline=True)
     e.add_field(name="Grade", value=part.grade_code or "—", inline=True)
     if part.colour:
@@ -102,12 +89,12 @@ def repair_plan_embed(phone, plan) -> discord.Embed:
             best = item.candidates[0]
             lines = []
             for c in item.candidates[:3]:
-                donor_bit = f" · from {c.source_donor.internal_id}" if c.source_donor else ""
+                pulled_bit = f" · pulled from {c.source_phone.internal_id}" if c.source_phone else ""
                 reserved_bit = " · **RESERVED**" if c.status == "RESERVED" else ""
                 proven_bit = f" · ✅ worked in {c.confirmed_working_in}" if c.confirmed_working_at else ""
                 lines.append(
                     f"`{c.internal_id}` £{c.cost} · "
-                    f"{c.location.code if c.location else 'no location'}{proven_bit}{donor_bit}{reserved_bit}"
+                    f"{c.location.code if c.location else 'no location'}{proven_bit}{pulled_bit}{reserved_bit}"
                 )
             e.add_field(
                 name=f"{rp.required_part_type.name} for {phone.model} × {rp.quantity} ({len(item.candidates)} candidate(s))",
@@ -133,7 +120,7 @@ def analysis_embed(phone, analysis) -> discord.Embed:
     )
     b = analysis.breakdown
     e.add_field(name="Purchase cost", value=f"£{b.purchase_cost}", inline=True)
-    e.add_field(name="Donor-allocated parts", value=f"£{b.donor_allocated_cost}", inline=True)
+    e.add_field(name="Harvested parts", value=f"£{b.harvested_part_cost}", inline=True)
     e.add_field(name="Purchased parts", value=f"£{b.purchased_part_cost}", inline=True)
     e.add_field(name="Labour", value=f"£{b.repair_labour_cost}", inline=True)
     e.add_field(name="External repair", value=f"£{b.external_repair_cost}", inline=True)
@@ -154,7 +141,7 @@ def sale_notification_embed(phone, sale, breakdown) -> discord.Embed:
                        description=phone.display_name())
     e.add_field(name="Sale price", value=f"£{sale.sale_price}", inline=True)
     e.add_field(name="Purchase cost", value=f"£{breakdown.purchase_cost}", inline=True)
-    e.add_field(name="Parts cost", value=f"£{breakdown.donor_allocated_cost + breakdown.purchased_part_cost}", inline=True)
+    e.add_field(name="Parts cost", value=f"£{breakdown.harvested_part_cost + breakdown.purchased_part_cost}", inline=True)
     e.add_field(name="eBay fees", value=f"£{breakdown.ebay_fees}", inline=True)
     e.add_field(name="Postage", value=f"£{breakdown.shipping_out_cost}", inline=True)
     e.add_field(name="NET PROFIT", value=f"**£{breakdown.net_profit}**", inline=True)

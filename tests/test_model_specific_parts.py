@@ -14,7 +14,7 @@ from app.models import Base
 from app.models.config_models import PhoneModelConfig
 from app.models.enums import AcquisitionType, PartSourceType, TestOutcome
 from app.models.inventory_models import Part
-from app.services import config_service, donors, job_actions, maintenance, orders as orders_service
+from app.services import config_service, harvest, job_actions, maintenance, orders as orders_service
 from app.services import parts as parts_service, phone_tickets, phones, pricing as pricing_service, repairs
 from tests.conftest import model_id
 from tests.test_job_panels import _line, _panel
@@ -86,15 +86,11 @@ async def test_received_parts_are_tagged_with_the_ordered_model(session, actor_i
     assert created[0].display_name() == "Battery (iPhone 13 Pro)"
 
 
-async def test_donor_teardown_tags_parts_with_the_donors_model(session, actor_id):
-    from tests.test_allocation import _teardown_standard
-    donor = await donors.buy_donor(session, donors.BuyDonorInput(
-        manufacturer="Apple", model="iPhone 13 Pro Max", variant=None, storage="128GB", colour="Gold",
-        purchase_price=Decimal("100"), purchase_date=dt.date(2026, 9, 1), seller_source="x",
-        fault_description="dead", notes=None, location_code=None), actor_id)
-    assert donor.phone_model_id == await model_id(session, "iPhone 13 Pro Max")
-    created = await _teardown_standard(session, donor, actor_id)
-    assert created and all(p.model_label() == "iPhone 13 Pro Max" for p in created)
+async def test_a_harvested_part_is_tagged_with_the_phones_model(session, actor_id):
+    phone = await _phone(session, actor_id, "iPhone 13 Pro Max")
+    await harvest.mark_for_parts(session, phone, actor_id, allow_untested=True)
+    part = await harvest.pull_part(session, phone, "Battery", actor_id)
+    assert part.model_label() == "iPhone 13 Pro Max" and part.source_phone_id == phone.id
 
 
 # ------------------------------------------------------------------ hard block
